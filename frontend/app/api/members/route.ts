@@ -279,7 +279,17 @@ export async function PATCH(request: Request) {
     }
     if (body.grade && GRADE_BASE_ELO[body.grade]) {
       pushParam("grade", body.grade);
-      pushParam("elo_score", GRADE_BASE_ELO[body.grade]);
+      if (typeof body.eloScore !== "number" || !Number.isFinite(body.eloScore)) {
+        const nextFloor = Math.max(
+          MIN_ELO_SCORE,
+          GRADE_BASE_ELO[body.grade]
+        );
+        values.push(nextFloor);
+        const paramRef = `$${values.length}`;
+        setClauses.push(
+          `elo_score = GREATEST(COALESCE(elo_score, ${paramRef}), ${paramRef})`
+        );
+      }
     }
     if (body.ageGroup) {
       pushParam("age_group", body.ageGroup);
@@ -296,12 +306,21 @@ export async function PATCH(request: Request) {
     }
 
     values.push(memberId);
-    await pool.query(
-      `UPDATE members SET ${setClauses.join(", ")} WHERE id = $${values.length};`,
+    const { rows } = await pool.query<{ elo_score: number }>(
+      `UPDATE members SET ${setClauses.join(", ")} WHERE id = $${values.length} RETURNING elo_score;`,
       values
     );
 
-    return NextResponse.json({ success: true, memberId });
+    const updatedEloScore =
+      rows[0]?.elo_score !== undefined
+        ? Math.max(MIN_ELO_SCORE, Math.round(Number(rows[0].elo_score)))
+        : undefined;
+
+    return NextResponse.json({
+      success: true,
+      memberId,
+      ...(updatedEloScore !== undefined ? { eloScore: updatedEloScore } : {}),
+    });
   } catch {
     return NextResponse.json(
       { success: false, message: "로컬 상태만 갱신되었습니다." },

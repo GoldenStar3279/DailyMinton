@@ -240,6 +240,23 @@ export const GRADE_BASE_ELO: Record<Grade, number> = {
   G: 1100,
 };
 
+/**
+ * 급수 변경(승급 등) 시 ELO 계산 정책:
+ * - 기존 누적 ELO가 새 급수 기본 점수보다 높으면 기존 누적 ELO 유지
+ * - 기존 누적 ELO가 새 급수 기본 점수보다 낮으면 새 급수 기본 점수로 상향
+ */
+export function resolveEloAfterGradeChange(
+  currentElo: number | undefined,
+  nextGrade: Grade
+): number {
+  const nextBaseElo = GRADE_BASE_ELO[nextGrade] ?? 1200;
+  const safeCurrent =
+    typeof currentElo === "number" && Number.isFinite(currentElo)
+      ? Math.round(currentElo)
+      : nextBaseElo;
+  return Math.max(MIN_ELO_SCORE, safeCurrent, nextBaseElo);
+}
+
 export const GRADE_SORT_ORDER: Record<Grade, number> = {
   S: 1,
   A: 2,

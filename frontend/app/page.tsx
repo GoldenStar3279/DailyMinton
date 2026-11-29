@@ -16,6 +16,7 @@ import {
   mergeMembersWithDbElos,
   MIN_ELO_SCORE,
   readLocalMemberElos,
+  resolveEloAfterGradeChange,
   saveLocalMemberElos,
 } from "@/data/membersData";
 import type {
@@ -520,23 +521,27 @@ export default function HomePage() {
         bio?: string;
       }
     ) => {
-      if (updates.grade) {
-        saveLocalMemberElos(
-          [{ memberId, eloScore: GRADE_BASE_ELO[updates.grade] }],
-          true
+      const targetMember = members.find((m) => m.id === memberId);
+      const nextGrade = updates.grade;
+      if (nextGrade) {
+        const nextEloScore = resolveEloAfterGradeChange(
+          targetMember?.eloScore ?? readLocalMemberElos()[String(memberId)],
+          nextGrade
         );
+        saveLocalMemberElos([{ memberId, eloScore: nextEloScore }], true);
       }
 
       setMembers((prev) =>
         prev.map((m) => {
           if (m.id !== memberId) return m;
           const nextGender = updates.gender ?? m.gender;
+          const resolvedElo = nextGrade
+            ? resolveEloAfterGradeChange(m.eloScore, nextGrade)
+            : m.eloScore;
           return {
             ...m,
             ...updates,
-            ...(updates.grade
-              ? { eloScore: GRADE_BASE_ELO[updates.grade] }
-              : {}),
+            ...(nextGrade ? { eloScore: resolvedElo } : {}),
             avatarGradient: getAvatarGradientByGender(nextGender, m.role),
           };
         })
@@ -548,8 +553,20 @@ export default function HomePage() {
         body: JSON.stringify({ memberId, ...updates }),
       })
         .then((res) => (res.ok ? res.json() : null))
-        .then((result: { success?: boolean } | null) => {
-          if (updates.grade && result?.success) {
+        .then((result: { success?: boolean; eloScore?: number } | null) => {
+          if (nextGrade && result?.success) {
+            if (typeof result.eloScore === "number") {
+              const serverElo = Math.max(
+                MIN_ELO_SCORE,
+                Math.round(result.eloScore)
+              );
+              saveLocalMemberElos([{ memberId, eloScore: serverElo }], false);
+              setMembers((prev) =>
+                prev.map((m) =>
+                  m.id === memberId ? { ...m, eloScore: serverElo } : m
+                )
+              );
+            }
             clearPendingMemberEloIds([memberId]);
           }
         })
@@ -557,7 +574,7 @@ export default function HomePage() {
           // ignore
         });
     },
-    []
+    [members]
   );
 
   // 모임장이 특정 멤버를 강퇴 처리

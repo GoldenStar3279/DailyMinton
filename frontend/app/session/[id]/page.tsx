@@ -22,6 +22,7 @@ import {
   mergeMembersWithDbElos,
   MIN_ELO_SCORE,
   readLocalMemberElos,
+  resolveEloAfterGradeChange,
   saveLocalMemberElos,
 } from "@/data/membersData";
 import type {
@@ -4359,9 +4360,18 @@ function SessionMatchContent() {
           <ProfileSection
             members={profileModalMembers}
             onUpdateMemberProfile={(memberId, updates) => {
-              if (updates.grade) {
+              const nextGrade = updates.grade;
+              if (nextGrade) {
+                const targetMember = profileModalMembers.find(
+                  (m) => m.id === memberId
+                );
+                const nextEloScore = resolveEloAfterGradeChange(
+                  targetMember?.eloScore ??
+                    readLocalMemberElos()[String(memberId)],
+                  nextGrade
+                );
                 saveLocalMemberElos(
-                  [{ memberId, eloScore: GRADE_BASE_ELO[updates.grade] }],
+                  [{ memberId, eloScore: nextEloScore }],
                   true
                 );
               }
@@ -4371,8 +4381,13 @@ function SessionMatchContent() {
                     ? {
                       ...m,
                       ...updates,
-                      ...(updates.grade
-                        ? { eloScore: GRADE_BASE_ELO[updates.grade] }
+                      ...(nextGrade
+                        ? {
+                          eloScore: resolveEloAfterGradeChange(
+                            m.eloScore,
+                            nextGrade
+                          ),
+                        }
                         : {}),
                       avatarGradient: getAvatarGradientByGender(
                         updates.gender ?? m.gender,
@@ -4393,8 +4408,13 @@ function SessionMatchContent() {
                       grade: updates.grade ?? p.grade,
                       ageGroup: updates.ageGroup ?? p.ageGroup,
                       injuryLevel: updates.injuryLevel ?? p.injuryLevel,
-                      ...(updates.grade
-                        ? { eloScore: GRADE_BASE_ELO[updates.grade] }
+                      ...(nextGrade
+                        ? {
+                          eloScore: resolveEloAfterGradeChange(
+                            p.eloScore,
+                            nextGrade
+                          ),
+                        }
                         : {}),
                     }
                     : p
@@ -4406,11 +4426,30 @@ function SessionMatchContent() {
                 body: JSON.stringify({ memberId, ...updates }),
               })
                 .then((res) => (res.ok ? res.json() : null))
-                .then((result: { success?: boolean } | null) => {
-                  if (updates.grade && result?.success) {
-                    clearPendingMemberEloIds([memberId]);
+                .then(
+                  (result: { success?: boolean; eloScore?: number } | null) => {
+                    if (nextGrade && result?.success) {
+                      if (typeof result.eloScore === "number") {
+                        const serverElo = Math.max(
+                          MIN_ELO_SCORE,
+                          Math.round(result.eloScore)
+                        );
+                        saveLocalMemberElos(
+                          [{ memberId, eloScore: serverElo }],
+                          false
+                        );
+                        setClubMembers((prev) =>
+                          prev.map((m) =>
+                            m.id === memberId
+                              ? { ...m, eloScore: serverElo }
+                              : m
+                          )
+                        );
+                      }
+                      clearPendingMemberEloIds([memberId]);
+                    }
                   }
-                })
+                )
                 .catch(() => {
                   // ignore
                 });

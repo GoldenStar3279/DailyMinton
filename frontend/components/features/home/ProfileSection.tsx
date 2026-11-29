@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { GenderBadge } from "@/components/common/GenderBadge";
 import { GRADE_BASE_ELO } from "@/data/membersData";
 import type {
@@ -74,6 +74,59 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
   const [mixedPartnerSearch, setMixedPartnerSearch] = useState("");
   const [avoidSearch, setAvoidSearch] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  // 프로필 조회 회원 검색형 드롭다운 상태 및 참조
+  const [isMemberPickerOpen, setIsMemberPickerOpen] = useState(false);
+  const [memberPickerSearch, setMemberPickerSearch] = useState("");
+  const memberPickerRef = useRef<HTMLDivElement | null>(null);
+  const switcherButtonRef = useRef<HTMLButtonElement | null>(null);
+  const memberSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const switcherButtonId = useId();
+  const switcherListboxId = useId();
+  const switcherSearchId = useId();
+
+  const filteredSwitcherMembers = useMemo(() => {
+    const keyword = memberPickerSearch.trim().toLowerCase();
+    if (!keyword) return members;
+    return members.filter((m) => {
+      const genderLabel = m.gender === "FEMALE" ? "여" : "남";
+      const gradeLabel = `${m.grade}조`;
+      return (
+        m.name.toLowerCase().includes(keyword) ||
+        m.nickname.toLowerCase().includes(keyword) ||
+        gradeLabel.toLowerCase().includes(keyword) ||
+        genderLabel.includes(keyword)
+      );
+    });
+  }, [members, memberPickerSearch]);
+
+  useEffect(() => {
+    if (!isMemberPickerOpen) return;
+    memberSearchInputRef.current?.focus();
+
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        memberPickerRef.current &&
+        !memberPickerRef.current.contains(e.target as Node)
+      ) {
+        setIsMemberPickerOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsMemberPickerOpen(false);
+        switcherButtonRef.current?.focus();
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isMemberPickerOpen]);
 
   // DB에서 전체 선호/기피 데이터 로드
   useEffect(() => {
@@ -334,26 +387,138 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
           </p>
         </div>
 
-        {/* 현재 프로필 설정 대상 회원 전환 */}
-        <div className="flex items-center gap-2">
+        {/* 현재 프로필 설정 대상 회원 전환 (검색형 드롭다운) */}
+        <div
+          ref={memberPickerRef}
+          className="flex flex-wrap items-center gap-2"
+        >
           <label
-            htmlFor="profile-member-switcher"
-            className="text-xs font-medium text-zinc-400"
+            htmlFor={switcherButtonId}
+            className="shrink-0 text-xs font-medium text-zinc-400"
           >
             프로필 조회 회원:
           </label>
-          <select
-            id="profile-member-switcher"
-            value={currentMember.id}
-            onChange={(e) => handleSelectProfileMember(Number(e.target.value))}
-            className="rounded-lg border border-zinc-700 bg-[#151821] px-3 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-[#5a9cf8]"
-          >
-            {members.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name} ({m.gender === "FEMALE" ? "여" : "남"} · {m.grade}조)
-              </option>
-            ))}
-          </select>
+          <div className="relative w-full sm:w-auto">
+            <button
+              ref={switcherButtonRef}
+              id={switcherButtonId}
+              type="button"
+              aria-haspopup="listbox"
+              aria-expanded={isMemberPickerOpen}
+              aria-controls={switcherListboxId}
+              onClick={() => {
+                setMemberPickerSearch("");
+                setIsMemberPickerOpen((prev) => !prev);
+              }}
+              className="flex w-full sm:min-w-[14rem] items-center justify-between gap-2 rounded-lg border border-zinc-700 bg-[#151821] px-3 py-1.5 text-xs font-semibold text-zinc-100 outline-none transition hover:border-zinc-500 focus-visible:border-[#5a9cf8] focus-visible:ring-2 focus-visible:ring-[#5a9cf8]/40"
+            >
+              <span className="truncate">
+                {currentMember.name} (
+                {currentMember.gender === "FEMALE" ? "여" : "남"} ·{" "}
+                {currentMember.grade}조)
+              </span>
+              <svg
+                className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${
+                  isMemberPickerOpen ? "rotate-180" : ""
+                }`}
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            </button>
+
+            {isMemberPickerOpen && (
+              <div className="absolute left-0 top-full z-40 mt-1.5 w-full min-w-[16rem] sm:w-72 rounded-xl border border-zinc-700 bg-[#151821] p-2 shadow-2xl shadow-black/70">
+                <label htmlFor={switcherSearchId} className="sr-only">
+                  프로필 조회 회원 검색
+                </label>
+                <input
+                  ref={memberSearchInputRef}
+                  id={switcherSearchId}
+                  type="search"
+                  value={memberPickerSearch}
+                  onChange={(e) => setMemberPickerSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      filteredSwitcherMembers.length > 0
+                    ) {
+                      e.preventDefault();
+                      handleSelectProfileMember(filteredSwitcherMembers[0].id);
+                      setIsMemberPickerOpen(false);
+                      setMemberPickerSearch("");
+                    }
+                  }}
+                  placeholder="이름·닉네임·급수(예: C조) 검색..."
+                  className="mb-2 w-full rounded-lg border border-zinc-700 bg-[#0d0f14] px-3 py-1.5 text-base sm:text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-[#5a9cf8]"
+                />
+                <div
+                  id={switcherListboxId}
+                  role="listbox"
+                  aria-labelledby={switcherButtonId}
+                  className="max-h-60 space-y-1 overflow-y-auto pr-0.5"
+                >
+                  {filteredSwitcherMembers.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-xs text-zinc-500">
+                      검색 결과가 없습니다.
+                    </div>
+                  ) : (
+                    filteredSwitcherMembers.map((m) => {
+                      const isSelected = m.id === currentMember.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            handleSelectProfileMember(m.id);
+                            setIsMemberPickerOpen(false);
+                            setMemberPickerSearch("");
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                            isSelected
+                              ? "bg-[#5a9cf8]/20 font-semibold text-white"
+                              : "text-zinc-200 hover:bg-zinc-800/80"
+                          }`}
+                        >
+                          <span className="truncate">
+                            {m.name}
+                            {m.nickname && m.nickname !== m.name ? (
+                              <span className="ml-1 text-[11px] font-normal text-zinc-400">
+                                ({m.nickname})
+                              </span>
+                            ) : null}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <GenderBadge
+                              gender={m.gender}
+                              grade={m.grade}
+                              ageGroup={m.ageGroup}
+                            />
+                            {isSelected ? (
+                              <span
+                                className="text-[#5a9cf8]"
+                                aria-hidden="true"
+                              >
+                                ✓
+                              </span>
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -399,24 +564,30 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-4 rounded-xl border border-zinc-800/80 bg-[#0d0f14]/80 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-center gap-3 sm:gap-4 rounded-xl border border-zinc-800/80 bg-[#0d0f14]/80 px-4 py-3">
           <div className="text-center">
-            <div className="text-[11px] text-zinc-400">순수 ELO</div>
-            <div className="mt-0.5 text-base font-bold text-white">
+            <div className="whitespace-nowrap text-[11px] text-zinc-400">
+              순수 ELO
+            </div>
+            <div className="mt-0.5 whitespace-nowrap text-base font-bold text-white">
               {baseElo}점
             </div>
           </div>
           <div className="h-7 w-px bg-zinc-800" />
           <div className="text-center">
-            <div className="text-[11px] text-zinc-400">연령 가점</div>
-            <div className="mt-0.5 text-base font-bold text-emerald-300">
+            <div className="whitespace-nowrap text-[11px] text-zinc-400">
+              연령 가점
+            </div>
+            <div className="mt-0.5 whitespace-nowrap text-base font-bold text-emerald-300">
               +{ageBonus}점
             </div>
           </div>
           <div className="h-7 w-px bg-zinc-800" />
           <div className="text-center">
-            <div className="text-[11px] text-[#5a9cf8]">최종 랭킹 점수</div>
-            <div className="mt-0.5 text-base font-bold text-[#5a9cf8]">
+            <div className="whitespace-nowrap text-[11px] text-[#5a9cf8]">
+              최종 랭킹 점수
+            </div>
+            <div className="mt-0.5 whitespace-nowrap text-base font-bold text-[#5a9cf8]">
               {totalRankingScore.toLocaleString()}점
             </div>
           </div>

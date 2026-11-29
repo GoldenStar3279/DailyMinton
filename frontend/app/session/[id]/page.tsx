@@ -41,6 +41,7 @@ import type {
   MatchDecisionLogEntry,
   MatchGame,
   MatchQueueFilter,
+  ParticipantStatus,
   PersistedSessionState,
   PlayerSortOption,
   SessionPlayer,
@@ -193,22 +194,197 @@ function normalizeNumberAssignmentRecord(
 }
 
 function normalizeSessionPlayers(players: SessionPlayer[]): SessionPlayer[] {
-  return players.map((p, idx) => ({
-    ...p,
-    eloScore: Math.max(
-      MIN_ELO_SCORE,
-      Number.isFinite(Number(p.eloScore))
-        ? Number(p.eloScore)
-        : GRADE_BASE_ELO[p.grade]
-    ),
-    arrivalOrder: Number(p.arrivalOrder) || idx + 1,
-    lastWaitStartedAt: Number(p.lastWaitStartedAt) || Date.now(),
-    totalGameCount: Math.max(0, Number(p.totalGameCount) || 0),
-    consecutiveGameCount: Math.max(0, Number(p.consecutiveGameCount) || 0),
-    wins: Math.max(0, Number(p.wins) || 0),
-    losses: Math.max(0, Number(p.losses) || 0),
-    cockQuantity: Math.max(0, Number(p.cockQuantity) || 0),
-  }));
+  return players.map((p, idx) => {
+    const normalizedStatus: ParticipantStatus =
+      p.status === "ARRIVED" ||
+      p.status === "WAITING" ||
+      p.status === "IN_GAME" ||
+      p.status === "RESTING" ||
+      p.status === "LEFT"
+        ? p.status
+        : p.cockSubmitted
+          ? "WAITING"
+          : "ARRIVED";
+
+    return {
+      ...p,
+      status: normalizedStatus,
+      eloScore: Math.max(
+        MIN_ELO_SCORE,
+        Number.isFinite(Number(p.eloScore))
+          ? Number(p.eloScore)
+          : GRADE_BASE_ELO[p.grade]
+      ),
+      arrivalOrder: Number(p.arrivalOrder) || idx + 1,
+      lastWaitStartedAt: Number(p.lastWaitStartedAt) || Date.now(),
+      totalGameCount: Math.max(0, Number(p.totalGameCount) || 0),
+      consecutiveGameCount: Math.max(0, Number(p.consecutiveGameCount) || 0),
+      wins: Math.max(0, Number(p.wins) || 0),
+      losses: Math.max(0, Number(p.losses) || 0),
+      cockQuantity: Math.max(0, Number(p.cockQuantity) || 0),
+    };
+  });
+}
+
+function repairSessionConsistency(params: {
+  players: SessionPlayer[];
+  waitingMatches: MatchGame[];
+  activeCourtMatches: MatchGame[];
+  courtAssignmentMap: Record<
+    number,
+    { currentMatchId: string; assignedOrder: number }
+  >;
+  draftMatch: MatchGame | null;
+}): {
+  players: SessionPlayer[];
+  waitingMatches: MatchGame[];
+  activeCourtMatches: MatchGame[];
+  courtAssignmentMap: Record<
+    number,
+    { currentMatchId: string; assignedOrder: number }
+  >;
+  draftMatch: MatchGame | null;
+} {
+  const normalizedPlayers = normalizeSessionPlayers(params.players);
+  const playerById = new Map<number, SessionPlayer>();
+  normalizedPlayers.forEach((p) => playerById.set(p.id, p));
+
+  const hasValidFourPlayers = (m: MatchGame): boolean => {
+    const ids = [...m.teamA, ...m.teamB];
+    return (
+      ids.length === 4 &&
+      new Set(ids).size === 4 &&
+      ids.every((id) => playerById.has(id))
+    );
+  };
+
+  const cleanedActiveCourtMatches =
+    params.activeCourtMatches.filter(hasValidFourPlayers);
+  const activeMatchMap = new Map<string, MatchGame>();
+  cleanedActiveCourtMatches.forEach((m) => activeMatchMap.set(m.id, m));
+
+  const cleanedAssignments: Record<
+    number,
+    { currentMatchId: string; assignedOrder: number }
+  > = {};
+  const assignedMatchIds = new Set<string>();
+  let maxOrder = 0;
+
+  Object.entries(params.courtAssignmentMap).forEach(([courtKey, entry]) => {
+    const courtNum = Number(courtKey);
+    if (
+      Number.isInteger(courtNum) &&
+      courtNum > 0 &&
+      entry &&
+      activeMatchMap.has(entry.currentMatchId) &&
+      !assignedMatchIds.has(entry.currentMatchId)
+    ) {
+      cleanedAssignments[courtNum] = entry;
+      assignedMatchIds.add(entry.currentMatchId);
+      maxOrder = Math.max(maxOrder, entry.assignedOrder || 0);
+    }
+  });
+
+  cleanedActiveCourtMatches.forEach((m) => {
+    if (assignedMatchIds.has(m.id)) return;
+    const cNum = m.courtNumber;
+    if (
+      typeof cNum === "number" &&
+      Number.isInteger(cNum) &&
+      cNum > 0 &&
+      !cleanedAssignments[cNum]
+    ) {
+      maxOrder += 1;
+      cleanedAssignments[cNum] = {
+        currentMatchId: m.id,
+        assignedOrder: maxOrder,
+      };
+      assignedMatchIds.add(m.id);
+    }
+  });
+
+  const inGamePlayerIds = new Set<number>();
+  cleanedActiveCourtMatches.forEach((m) => {
+    m.teamA.forEach((id) => inGamePlayerIds.add(id));
+    m.teamB.forEach((id) => inGamePlayerIds.add(id));
+  });
+
+  const cleanedWaitingMatches = params.waitingMatches.filter((m) => {
+    if (!hasValidFourPlayers(m)) return false;
+    const ids = [...m.teamA, ...m.teamB];
+    // 퇴장(LEFT)되었거나 콕 미제출 상태에서 확정 대기열에 남은 불일치 매치는 제거
+    return ids.every((id) => {
+      const p = playerById.get(id);
+      if (!p) return false;
+      if (p.status === "LEFT") return false;
+      if (p.status === "ARRIVED" && !p.cockSubmitted) return false;
+      return true;
+    });
+  });
+
+  const waitingPlayerIds = new Set<number>();
+  cleanedWaitingMatches.forEach((m) => {
+    m.teamA.forEach((id) => waitingPlayerIds.add(id));
+    m.teamB.forEach((id) => waitingPlayerIds.add(id));
+  });
+
+  const repairedPlayers = normalizedPlayers.map((p): SessionPlayer => {
+    if (inGamePlayerIds.has(p.id)) {
+      return p.status === "IN_GAME" ? p : { ...p, status: "IN_GAME" };
+    }
+
+    // 코트 매치에는 없는데 IN_GAME 상태가 남아있거나 레거시 RESERVED 상태인 경우 자동 복구
+    if (p.status === "IN_GAME" || p.status === "RESERVED") {
+      return {
+        ...p,
+        status: p.cockSubmitted ? "WAITING" : "ARRIVED",
+      };
+    }
+
+    // 확정 대기열(waitingMatches)에 남아 있는데 휴식/참석예정 상태로 어긋난 경우 대기 상태로 복원
+    if (
+      waitingPlayerIds.has(p.id) &&
+      (p.status === "RESTING" || p.status === "ARRIVED")
+    ) {
+      return {
+        ...p,
+        status: p.cockSubmitted ? "WAITING" : "ARRIVED",
+      };
+    }
+
+    return p;
+  });
+
+  const repairedPlayerMap = new Map<number, SessionPlayer>();
+  repairedPlayers.forEach((p) => repairedPlayerMap.set(p.id, p));
+
+  let repairedDraft: MatchGame | null = params.draftMatch;
+  if (repairedDraft) {
+    const ids = [...repairedDraft.teamA, ...repairedDraft.teamB];
+    const validDraft =
+      ids.length === 4 &&
+      new Set(ids).size === 4 &&
+      !ids.some((id) => waitingPlayerIds.has(id)) &&
+      ids.every((id) => {
+        const p = repairedPlayerMap.get(id);
+        if (!p) return false;
+        if (repairedDraft?.isReservedMatch) {
+          return p.status === "WAITING" || p.status === "IN_GAME";
+        }
+        return p.status === "WAITING";
+      });
+    if (!validDraft) {
+      repairedDraft = null;
+    }
+  }
+
+  return {
+    players: repairedPlayers,
+    waitingMatches: cleanedWaitingMatches,
+    activeCourtMatches: cleanedActiveCourtMatches,
+    courtAssignmentMap: cleanedAssignments,
+    draftMatch: repairedDraft,
+  };
 }
 
 function isValidPersistedSessionState(
@@ -701,19 +877,26 @@ function SessionMatchContent() {
       cachedLogs: MatchDecisionLogEntry[],
       syncPersistedFingerprint: boolean
     ) => {
-      const nextWaiting = Array.isArray(snap.waitingMatches)
-        ? snap.waitingMatches
-        : [];
-      const nextActive = Array.isArray(snap.activeCourtMatches)
-        ? snap.activeCourtMatches
-        : [];
-      const nextAssignments = normalizeNumberAssignmentRecord(
-        snap.courtAssignmentMap
-      );
+      const repaired = repairSessionConsistency({
+        players: resolvedPlayers,
+        waitingMatches: Array.isArray(snap.waitingMatches)
+          ? snap.waitingMatches
+          : [],
+        activeCourtMatches: Array.isArray(snap.activeCourtMatches)
+          ? snap.activeCourtMatches
+          : [],
+        courtAssignmentMap: normalizeNumberAssignmentRecord(
+          snap.courtAssignmentMap
+        ),
+        draftMatch: snap.draftMatch ?? null,
+      });
+      const nextWaiting = repaired.waitingMatches;
+      const nextActive = repaired.activeCourtMatches;
+      const nextAssignments = repaired.courtAssignmentMap;
       const nextOverrides = normalizeNumberBooleanRecord(
         snap.courtActiveOverrides
       );
-      const nextDraft = snap.draftMatch ?? null;
+      const nextDraft = repaired.draftMatch;
       const nextDismissed = snap.dismissedAutoReservationSig ?? null;
       const nextRematchStep =
         typeof snap.rematchStep === "number" &&
@@ -732,7 +915,7 @@ function SessionMatchContent() {
         : [];
       const nextLogs = mergeLogs(snap.decisionLogs ?? [], cachedLogs);
 
-      setPlayers(resolvedPlayers);
+      setPlayers(repaired.players);
       setWaitingMatches(nextWaiting);
       setActiveCourtMatches(nextActive);
       setCourtAssignmentMap(nextAssignments);
@@ -1286,6 +1469,21 @@ function SessionMatchContent() {
         .map((id) => playerMap.get(id))
         .filter((p): p is SessionPlayer => p !== undefined);
 
+      const isDraftValid =
+        draftPlayers.length === 4 &&
+        new Set(draftPlayers.map((p) => p.id)).size === 4 &&
+        draftPlayers.every(
+          (p) =>
+            !confirmedReservedIds.has(p.id) &&
+            (draftMatch.isReservedMatch
+              ? p.status === "WAITING" || p.status === "IN_GAME"
+              : p.status === "WAITING")
+        );
+
+      if (!isDraftValid) {
+        return autoReservationDraft ?? autoVacuumDraft;
+      }
+
       if (
         draftPlayers.length === 4 &&
         hasAnyAvoidInGroup(draftPlayers, preferencesMap)
@@ -1322,6 +1520,7 @@ function SessionMatchContent() {
   }, [
     draftMatch,
     playerMap,
+    confirmedReservedIds,
     preferencesMap,
     unassignedWaitingPool,
     activeCourtMatches.length,
@@ -1335,9 +1534,13 @@ function SessionMatchContent() {
     autoVacuumDraft,
   ]);
 
+  // 실제로 화면(3. 대기현황)에 Draft 카드가 렌더링되는 경우에만 선수현황에서 제외
+  const isDraftVisible =
+    (isAdmin || isAdminVacuumDetected) && Boolean(activeDraftMatch);
+
   const reservedPlayerIds = useMemo(() => {
     const set = new Set<number>();
-    if (activeDraftMatch) {
+    if (isDraftVisible && activeDraftMatch) {
       activeDraftMatch.teamA.forEach((id) => set.add(id));
       activeDraftMatch.teamB.forEach((id) => set.add(id));
     }
@@ -1346,7 +1549,78 @@ function SessionMatchContent() {
       m.teamB.forEach((id) => set.add(id));
     });
     return set;
-  }, [activeDraftMatch, waitingMatches]);
+  }, [isDraftVisible, activeDraftMatch, waitingMatches]);
+
+  const displayedCourtMatchIds = useMemo(
+    () =>
+      new Set(
+        courts
+          .map((c) => c.currentMatchId)
+          .filter((id): id is string => Boolean(id))
+      ),
+    [courts]
+  );
+
+  // 코트 매핑/코트 수 불일치로 기본 코트 그리드에 표시되지 않은 진행 중 매치 복구용
+  const orphanedActiveCourtMatches = useMemo(
+    () => activeCourtMatches.filter((m) => !displayedCourtMatchIds.has(m.id)),
+    [activeCourtMatches, displayedCourtMatchIds]
+  );
+
+  const activeCourtPlayerIds = useMemo(() => {
+    const set = new Set<number>();
+    activeCourtMatches.forEach((m) => {
+      m.teamA.forEach((id) => set.add(id));
+      m.teamB.forEach((id) => set.add(id));
+    });
+    return set;
+  }, [activeCourtMatches]);
+
+  const unreservedWaitingPlayersCount = useMemo(
+    () =>
+      players.filter(
+        (p) => p.status === "WAITING" && !reservedPlayerIds.has(p.id)
+      ).length,
+    [players, reservedPlayerIds]
+  );
+
+  // 어느 패널에도 속하지 못한 고아 상태(IN_GAME인데 코트 없음 / 레거시 RESERVED) 감지
+  const orphanedStatusPlayers = useMemo(
+    () =>
+      players.filter((p) => {
+        if (p.status === "IN_GAME") {
+          return (
+            !activeCourtPlayerIds.has(p.id) && !reservedPlayerIds.has(p.id)
+          );
+        }
+        if (p.status === "RESERVED") {
+          return !reservedPlayerIds.has(p.id);
+        }
+        return false;
+      }),
+    [players, activeCourtPlayerIds, reservedPlayerIds]
+  );
+
+  const handleRepairOrphanedStates = useCallback(() => {
+    const repaired = repairSessionConsistency({
+      players,
+      waitingMatches,
+      activeCourtMatches,
+      courtAssignmentMap,
+      draftMatch,
+    });
+    setPlayers(repaired.players);
+    setWaitingMatches(repaired.waitingMatches);
+    setActiveCourtMatches(repaired.activeCourtMatches);
+    setCourtAssignmentMap(repaired.courtAssignmentMap);
+    setDraftMatch(repaired.draftMatch);
+  }, [
+    players,
+    waitingMatches,
+    activeCourtMatches,
+    courtAssignmentMap,
+    draftMatch,
+  ]);
 
   // 1) 정모 참석예정자 리스트 (status === "ARRIVED")
   const arrivedPlayers = useMemo(
@@ -2031,11 +2305,15 @@ function SessionMatchContent() {
     setWaitingMatches((prev) => [...prev, newMatch]);
     upsertConfirmedHistory(newMatch, false);
     setManualSelectedIds([]);
+    if (queueFilter !== "ALL" && queueFilter !== newMatch.matchType) {
+      setQueueFilter("ALL");
+    }
   }, [
     manualSelectedIds,
     playerMap,
     confirmedMatchHistory,
     upsertConfirmedHistory,
+    queueFilter,
   ]);
 
   const handleConfirmDraftToQueue = useCallback(
@@ -2327,8 +2605,11 @@ function SessionMatchContent() {
         { ...match, status: "CONFIRMED", courtNumber: undefined },
         ...prev,
       ]);
+      if (queueFilter !== "ALL" && queueFilter !== match.matchType) {
+        setQueueFilter("ALL");
+      }
     },
-    [activeCourtMatches]
+    [activeCourtMatches, queueFilter]
   );
 
   const syncMemberElosToStorageAndDb = useCallback(
@@ -2864,13 +3145,12 @@ function SessionMatchContent() {
             <button
               type="button"
               onClick={() => {
-                setIsAdmin((prev) => {
-                  const next = !prev;
-                  if (!next) {
-                    setManualSelectedIds([]);
-                  }
-                  return next;
-                });
+                const next = !isAdmin;
+                setIsAdmin(next);
+                if (!next) {
+                  setManualSelectedIds([]);
+                  setDraftMatch(null);
+                }
               }}
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${isAdmin
                   ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
@@ -2935,6 +3215,37 @@ function SessionMatchContent() {
                 )}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {orphanedStatusPlayers.length > 0 && (
+        <div className="mx-auto max-w-[1600px] px-4 pt-3 sm:px-6">
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-3 text-xs text-rose-100 sm:text-sm"
+          >
+            <div className="space-y-0.5">
+              <p className="font-extrabold text-rose-300">
+                ⚠️ 상태 불일치로 목록에서 누락된 인원 {orphanedStatusPlayers.length}명 감지됨
+              </p>
+              <p className="text-xs text-rose-200/90">
+                대상:{" "}
+                {orphanedStatusPlayers
+                  .map(
+                    (p) =>
+                      `${p.name}(${p.cockSubmitted ? "콕제출 완료" : "콕 미제출"})`
+                  )
+                  .join(", ")}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleRepairOrphanedStates}
+              className="shrink-0 rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-extrabold text-white transition hover:bg-rose-400"
+            >
+              상태 즉시 복구
+            </button>
           </div>
         </div>
       )}
@@ -3265,6 +3576,54 @@ function SessionMatchContent() {
                 );
               })}
             </div>
+            {orphanedActiveCourtMatches.length > 0 && (
+              <div className="mt-4 space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
+                <p className="text-xs font-extrabold text-amber-300">
+                  ⚠️ 코트 배치 목록 외 진행 중인 경기 ({orphanedActiveCourtMatches.length}팀)
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {orphanedActiveCourtMatches.map((m) => {
+                    const renderTeamNames = (ids: [number, number]) =>
+                      ids
+                        .map((id) => playerMap.get(id)?.name ?? `#${id}`)
+                        .join(" · ");
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-lg border border-amber-400/30 bg-zinc-900/90 p-2.5 text-xs"
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <span className="font-bold text-amber-300">
+                            {m.courtNumber ? `${m.courtNumber}번 코트` : "코트 미지정"} ·{" "}
+                            {MATCH_TYPE_LABEL[m.matchType]}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleFinishCourtMatch(m.id, null)}
+                              className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-semibold text-zinc-200 hover:bg-zinc-700"
+                            >
+                              무승부 종료
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleUnassignCourtMatch(m.id)}
+                              className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25"
+                            >
+                              전원 미배정
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-zinc-200">
+                          A팀: {renderTeamNames(m.teamA)} vs B팀:{" "}
+                          {renderTeamNames(m.teamB)}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
 
           {/* =====================================================
@@ -3525,9 +3884,36 @@ function SessionMatchContent() {
                 );
               })()}
 
+            {waitingMatches.length > filteredWaitingMatches.length && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                <span>
+                  현재 필터(
+                  <strong>
+                    {queueFilter === "ALL"
+                      ? "전체"
+                      : MATCH_TYPE_LABEL[queueFilter]}
+                  </strong>
+                  ) 외 대기 게임{" "}
+                  <strong>
+                    {waitingMatches.length - filteredWaitingMatches.length}팀
+                  </strong>
+                  이 숨겨져 있습니다.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter("ALL")}
+                  className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 transition hover:bg-amber-300"
+                >
+                  전체 보기 ({waitingMatches.length}팀)
+                </button>
+              </div>
+            )}
+
             {filteredWaitingMatches.length === 0 ? (
               <div className="rounded-xl border border-dashed border-zinc-800 py-8 text-center text-xs text-zinc-500">
-                현재 대기현황에 등록된 게임이 없습니다.
+                {waitingMatches.length > 0
+                  ? `선택한 종목(${queueFilter === "ALL" ? "전체" : MATCH_TYPE_LABEL[queueFilter]})에 해당하는 대기 게임이 없습니다.`
+                  : "현재 대기현황에 등록된 게임이 없습니다."}
                 {isAdmin && (
                   <>
                     <br />
@@ -3789,12 +4175,31 @@ function SessionMatchContent() {
             </div>
 
             {waitingPlayers.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-500">
-                현재 대기 중인 선수가 없습니다.
-                <br />
-                <strong>1. 정모 참석예정자</strong>에서{" "}
-                <strong>콕 제출</strong>을 눌러주세요.
-              </div>
+              playerSearch.trim().length > 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-400">
+                  <p>
+                    &ldquo;{playerSearch.trim()}&rdquo; 검색 결과와 일치하는
+                    대기 선수가 없습니다.
+                  </p>
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    (현재 미배정 대기 인원 총 {unreservedWaitingPlayersCount}명)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPlayerSearch("")}
+                    className="mt-3 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-[11px] font-bold text-zinc-200 transition hover:bg-zinc-700"
+                  >
+                    검색어 초기화
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-500">
+                  현재 대기 중인 선수가 없습니다.
+                  <br />
+                  <strong>1. 정모 참석예정자</strong>에서{" "}
+                  <strong>콕 제출</strong>을 눌러주세요.
+                </div>
+              )
             ) : (
               <div className="max-h-[460px] space-y-2 overflow-y-auto pr-1">
                 {waitingPlayers.map((player) => (

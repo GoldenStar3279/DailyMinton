@@ -7,6 +7,7 @@ import { Modal } from "@/components/common/Modal";
 import { MeetupScheduleSection } from "@/components/features/home/MeetupScheduleSection";
 import { MemberListSection } from "@/components/features/home/MemberListSection";
 import { MemberManagementSection } from "@/components/features/home/MemberManagementSection";
+import { MonthlyRankingSection } from "@/components/features/home/MonthlyRankingSection";
 import { ProfileSection } from "@/components/features/home/ProfileSection";
 import {
   clearPendingMemberEloIds,
@@ -27,12 +28,15 @@ import type {
   MeetupScheduleDto,
   MemberDto,
 } from "@/types/home";
+import { getKstNowParts } from "@/utils/monthlyRanking";
 
 type MainTabType = "홈" | "랭킹" | "회원관리" | "프로필";
+type RankingSubTab = "OVERALL" | "MONTHLY";
 
 export default function HomePage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<MainTabType>("홈");
+  const [rankingSubTab, setRankingSubTab] = useState<RankingSubTab>("OVERALL");
   const [isAdmin, setIsAdmin] = useState(true);
   const [meetups, setMeetups] = useState<MeetupScheduleDto[]>(() => {
     if (typeof window !== "undefined") {
@@ -604,6 +608,7 @@ export default function HomePage() {
     const trimmedNickname = newMemberForm.nickname.trim() || trimmedName;
     const tempId = Date.now();
 
+    const todayDate = getKstNowParts().todayDate;
     const optimisticMember: MemberDto = {
       id: tempId,
       name: trimmedName,
@@ -613,7 +618,8 @@ export default function HomePage() {
       grade: newMemberForm.grade,
       ageGroup: newMemberForm.ageGroup,
       bio: newMemberForm.bio.trim() || ".",
-      joinedAt: newMemberForm.joinedAt || "2026-11-18",
+      joinedAt: newMemberForm.joinedAt || todayDate,
+      eloScore: GRADE_BASE_ELO[newMemberForm.grade],
       avatarGradient: getAvatarGradientByGender(newMemberForm.gender, "MEMBER"),
       avatarEmoji: "🏸",
     };
@@ -626,7 +632,7 @@ export default function HomePage() {
       gender: "MALE",
       grade: "F",
       ageGroup: "30S",
-      joinedAt: "2026-11-18",
+      joinedAt: todayDate,
       bio: "안녕하세요! 데일리민턴 신입 회원입니다.",
     });
 
@@ -698,6 +704,12 @@ export default function HomePage() {
     [isAdmin]
   );
 
+  const openNewMemberModal = useCallback(() => {
+    const todayDate = getKstNowParts().todayDate;
+    setNewMemberForm((prev) => ({ ...prev, joinedAt: todayDate }));
+    setIsNewMemberModalOpen(true);
+  }, []);
+
   const handleToggleRoleMode = useCallback(() => {
     setIsAdmin((prev) => {
       const nextIsAdmin = !prev;
@@ -743,7 +755,7 @@ export default function HomePage() {
             {isAdmin && (
               <button
                 type="button"
-                onClick={() => setIsNewMemberModalOpen(true)}
+                onClick={openNewMemberModal}
                 className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[#5a9cf8] px-2.5 py-1.5 text-xs font-bold text-white transition hover:bg-[#488be8] sm:px-3"
               >
                 + 신입 회원 추가
@@ -799,75 +811,112 @@ export default function HomePage() {
         )}
 
         {activeTab === "랭킹" && (
-          /* 랭킹 탭 화면 */
-          <section aria-labelledby="ranking-heading">
-            <div className="mb-4 flex items-center justify-between">
-              <h2
-                id="ranking-heading"
-                className="text-[18px] font-bold tracking-tight text-zinc-100"
+          /* 랭킹 탭 화면 (전체 누적 랭킹 vs 월간 ELO 상승 랭킹) */
+          <div className="space-y-5">
+            <div
+              role="group"
+              aria-label="랭킹 보기 방식"
+              className="inline-flex rounded-xl border border-zinc-800 bg-[#151821] p-1"
+            >
+              <button
+                type="button"
+                aria-pressed={rankingSubTab === "OVERALL"}
+                onClick={() => setRankingSubTab("OVERALL")}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition sm:text-sm ${
+                  rankingSubTab === "OVERALL"
+                    ? "bg-[#5a9cf8] text-white shadow-sm"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
               >
-                전체 회원 랭킹 ({rankedMembers.length}명)
-              </h2>
-              <span className="text-xs text-zinc-400">
-                기준: 순수 ELO 경기력 점수 + 연령대 가점
-              </span>
+                🏆 전체 랭킹 (누적)
+              </button>
+              <button
+                type="button"
+                aria-pressed={rankingSubTab === "MONTHLY"}
+                onClick={() => setRankingSubTab("MONTHLY")}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition sm:text-sm ${
+                  rankingSubTab === "MONTHLY"
+                    ? "bg-[#5a9cf8] text-white shadow-sm"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                📈 월간 상승 랭킹
+              </button>
             </div>
 
-            <ul className="space-y-2.5">
-              {rankedMembers.map(
-                ({ member, eloScore, ageBonus, rankingScore, rank }) => {
-                  return (
-                    <li
-                      key={member.id}
-                      className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
-                    >
-                      <div className="flex items-center gap-3.5">
-                        <span
-                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                            rank <= 3
-                              ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
-                              : "bg-zinc-800 text-zinc-400"
-                          }`}
-                        >
-                          {rank}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[14.5px] font-bold text-zinc-100">
-                            {member.name}
-                          </span>
-                          {member.nickname !== member.name && (
-                            <span className="text-xs text-zinc-400">
-                              ({member.nickname})
-                            </span>
-                          )}
-                          <GenderBadge
-                            gender={member.gender}
-                            grade={member.grade}
-                            ageGroup={member.ageGroup}
-                          />
-                        </div>
-                      </div>
+            {rankingSubTab === "OVERALL" ? (
+              <section aria-labelledby="ranking-heading">
+                <div className="mb-4 flex items-center justify-between">
+                  <h2
+                    id="ranking-heading"
+                    className="text-[18px] font-bold tracking-tight text-zinc-100"
+                  >
+                    전체 회원 랭킹 ({rankedMembers.length}명)
+                  </h2>
+                  <span className="text-xs text-zinc-400">
+                    기준: 순수 ELO 경기력 점수 + 연령대 가점
+                  </span>
+                </div>
 
-                      <div className="text-right">
-                        <div className="text-sm font-bold text-[#5a9cf8]">
-                          {rankingScore.toLocaleString()}점
-                        </div>
-                        <div className="text-[11px] text-zinc-500">
-                          ELO {eloScore} + 가점 {ageBonus}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                }
-              )}
-            </ul>
-          </section>
+                <ul className="space-y-2.5">
+                  {rankedMembers.map(
+                    ({ member, eloScore, ageBonus, rankingScore, rank }) => {
+                      return (
+                        <li
+                          key={member.id}
+                          className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
+                        >
+                          <div className="flex items-center gap-3.5">
+                            <span
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                rank <= 3
+                                  ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
+                                  : "bg-zinc-800 text-zinc-400"
+                              }`}
+                            >
+                              {rank}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[14.5px] font-bold text-zinc-100">
+                                {member.name}
+                              </span>
+                              {member.nickname !== member.name && (
+                                <span className="text-xs text-zinc-400">
+                                  ({member.nickname})
+                                </span>
+                              )}
+                              <GenderBadge
+                                gender={member.gender}
+                                grade={member.grade}
+                                ageGroup={member.ageGroup}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="text-right">
+                            <div className="text-sm font-bold text-[#5a9cf8]">
+                              {rankingScore.toLocaleString()}점
+                            </div>
+                            <div className="text-[11px] text-zinc-500">
+                              ELO {eloScore} + 가점 {ageBonus}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    }
+                  )}
+                </ul>
+              </section>
+            ) : (
+              <MonthlyRankingSection members={members} />
+            )}
+          </div>
         )}
 
         {activeTab === "회원관리" && isAdmin && (
           <MemberManagementSection
             members={members}
-            onOpenNewMemberModal={() => setIsNewMemberModalOpen(true)}
+            onOpenNewMemberModal={openNewMemberModal}
             onToggleStaffRole={handleToggleStaffRole}
             onUpdateMemberInfo={handleUpdateMemberInfo}
             onKickMember={handleKickMember}

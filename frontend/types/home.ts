@@ -69,3 +69,44 @@ export interface MemberPreferenceDto {
   mixedPartnerId?: number | null;
   avoidMemberIds: number[];
 }
+
+export interface MonthlyRankingItemDto {
+  memberId: number;
+  name: string;
+  nickname: string;
+  role: MemberRole;
+  gender: Gender;
+  grade: Grade;
+  ageGroup: AgeGroup;
+  joinedAt: string; // YYYY-MM-DD
+  isNewMemberThisMonth: boolean;
+  startElo: number;
+  endElo: number;
+  eloDelta: number;
+  ageBonus: number;
+  rankingScore: number;
+  rank: number;
+}
+
+export interface MonthlyRankingSummaryDto {
+  totalCount: number;
+  changedCount: number;
+  improvedCount: number;
+  declinedCount: number;
+  unchangedCount: number;
+  newMemberCount: number;
+  topDelta: number;
+  topMemberName: string | null;
+}
+
+export interface MonthlyRankingResponseDto {
+  source: "db" | "fallback";
+  month: string;
+  currentMonth: string;
+  isCurrentMonth: boolean;
+  prevMonth: string;
+  hasPrevMonthSnapshot: boolean;
+  availableMonths: string[];
+  summary: MonthlyRankingSummaryDto;
+  items: MonthlyRankingItemDto[];
+}

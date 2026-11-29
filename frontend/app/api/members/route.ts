@@ -5,6 +5,11 @@ import {
   MIN_ELO_SCORE,
 } from "@/data/membersData";
 import { getDbPool } from "@/lib/db";
+import {
+  ensureBaselineSnapshotForMonth,
+  ensureMonthlySnapshotSchema,
+  recordNewMemberMonthlySnapshot,
+} from "@/lib/monthlySnapshot";
 import type {
   AgeGroup,
   Gender,
@@ -13,6 +18,7 @@ import type {
   MemberDto,
   MemberRole,
 } from "@/types/home";
+import { getKstNowParts } from "@/utils/monthlyRanking";
 
 interface DbMemberRow {
   id: number;
@@ -135,49 +141,73 @@ export async function POST(request: Request) {
     const gender: Gender = body.gender === "FEMALE" ? "FEMALE" : "MALE";
     const grade: Grade = body.grade || "F";
     const ageGroup: AgeGroup = body.ageGroup || "30S";
-    const joinedAt = (body.joinedAt || "2026-11-18").trim();
+    const kstNow = getKstNowParts();
+    const joinedAt = (body.joinedAt || kstNow.todayDate).trim();
     const eloScore = GRADE_BASE_ELO[grade] ?? 1200;
 
     const pool = getDbPool();
-    const { rows } = await pool.query<{ id: number }>(
-      `
-      INSERT INTO members (
-        name,
-        login_id,
-        password_hash,
-        role,
-        gender,
-        grade,
-        age_group,
-        injury_level,
-        elo_score,
-        is_active,
-        joined_at
-      )
-      VALUES ($1, $2, '{noop}1234', 'MEMBER', $3, $4, $5, 'NONE', $6, TRUE, $7::timestamptz)
-      ON CONFLICT (login_id) DO UPDATE SET
-        name = EXCLUDED.name,
-        gender = EXCLUDED.gender,
-        grade = EXCLUDED.grade,
-        age_group = EXCLUDED.age_group,
-        elo_score = EXCLUDED.elo_score,
-        is_active = TRUE,
-        joined_at = EXCLUDED.joined_at,
-        updated_at = now()
-      RETURNING id;
-      `,
-      [
-        rawName,
-        rawNickname,
-        gender,
-        grade,
-        ageGroup,
-        eloScore,
-        `${joinedAt} 09:00:00+09`,
-      ]
-    );
+    await ensureMonthlySnapshotSchema(pool);
 
-    const insertedId = Number(rows[0]?.id) || Date.now();
+    const client = await pool.connect();
+    let insertedId = 0;
+    try {
+      await client.query("BEGIN");
+      await ensureBaselineSnapshotForMonth(client, kstNow.snapshotDate);
+
+      const { rows } = await client.query<{ id: number }>(
+        `
+        INSERT INTO members (
+          name,
+          login_id,
+          password_hash,
+          role,
+          gender,
+          grade,
+          age_group,
+          injury_level,
+          elo_score,
+          is_active,
+          joined_at
+        )
+        VALUES ($1, $2, '{noop}1234', 'MEMBER', $3, $4, $5, 'NONE', $6, TRUE, $7::timestamptz)
+        ON CONFLICT (login_id) DO UPDATE SET
+          name = EXCLUDED.name,
+          gender = EXCLUDED.gender,
+          grade = EXCLUDED.grade,
+          age_group = EXCLUDED.age_group,
+          elo_score = EXCLUDED.elo_score,
+          is_active = TRUE,
+          joined_at = EXCLUDED.joined_at,
+          updated_at = now()
+        RETURNING id;
+        `,
+        [
+          rawName,
+          rawNickname,
+          gender,
+          grade,
+          ageGroup,
+          eloScore,
+          `${joinedAt} 09:00:00+09`,
+        ]
+      );
+
+      insertedId = Number(rows[0]?.id) || Date.now();
+      await recordNewMemberMonthlySnapshot(
+        client,
+        kstNow.snapshotDate,
+        insertedId,
+        eloScore,
+        ageGroup
+      );
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
 
     return NextResponse.json({
       success: true,
@@ -222,9 +252,12 @@ export async function PATCH(request: Request) {
       );
 
       if (validUpdates.length > 0) {
+        await ensureMonthlySnapshotSchema(pool);
+        const kstNow = getKstNowParts();
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          await ensureBaselineSnapshotForMonth(client, kstNow.snapshotDate);
           for (const u of validUpdates) {
             await client.query(
               "UPDATE members SET elo_score = $1, updated_at = now() WHERE id = $2;",
@@ -305,15 +338,43 @@ export async function PATCH(request: Request) {
       pushParam("elo_score", Math.max(MIN_ELO_SCORE, Math.round(body.eloScore)));
     }
 
+    const hasGradeOrEloMutation =
+      Boolean(body.grade && GRADE_BASE_ELO[body.grade]) ||
+      (typeof body.eloScore === "number" && Number.isFinite(body.eloScore));
+
     values.push(memberId);
-    const { rows } = await pool.query<{ elo_score: number }>(
-      `UPDATE members SET ${setClauses.join(", ")} WHERE id = $${values.length} RETURNING elo_score;`,
-      values
-    );
+    let updatedEloRow: { elo_score: number } | undefined;
+
+    if (hasGradeOrEloMutation) {
+      await ensureMonthlySnapshotSchema(pool);
+      const kstNow = getKstNowParts();
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await ensureBaselineSnapshotForMonth(client, kstNow.snapshotDate);
+        const { rows } = await client.query<{ elo_score: number }>(
+          `UPDATE members SET ${setClauses.join(", ")} WHERE id = $${values.length} RETURNING elo_score;`,
+          values
+        );
+        updatedEloRow = rows[0];
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+    } else {
+      const { rows } = await pool.query<{ elo_score: number }>(
+        `UPDATE members SET ${setClauses.join(", ")} WHERE id = $${values.length} RETURNING elo_score;`,
+        values
+      );
+      updatedEloRow = rows[0];
+    }
 
     const updatedEloScore =
-      rows[0]?.elo_score !== undefined
-        ? Math.max(MIN_ELO_SCORE, Math.round(Number(rows[0].elo_score)))
+      updatedEloRow?.elo_score !== undefined
+        ? Math.max(MIN_ELO_SCORE, Math.round(Number(updatedEloRow.elo_score)))
         : undefined;
 
     return NextResponse.json({

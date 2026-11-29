@@ -29,6 +29,206 @@ export function getAgeGroupBonus(ageGroup: AgeGroup): number {
   return AGE_GROUP_BONUS[ageGroup] ?? 0;
 }
 
+const MEMBER_ELOS_STORAGE_KEY = "dailyminton_member_elos";
+const MEMBER_ELOS_PENDING_KEY = "dailyminton_member_elos_pending";
+
+export function readLocalMemberElos(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(MEMBER_ELOS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function readPendingMemberEloIds(): Set<number> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = localStorage.getItem(MEMBER_ELOS_PENDING_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.map(Number).filter((id) => Number.isInteger(id) && id > 0)
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveLocalMemberElos(
+  updates: Array<{ memberId: number; eloScore: number }>,
+  markPending = true
+): void {
+  if (typeof window === "undefined" || updates.length === 0) return;
+  try {
+    const currentMap = readLocalMemberElos();
+    const pendingSet = markPending ? readPendingMemberEloIds() : null;
+
+    updates.forEach((u) => {
+      currentMap[String(u.memberId)] = Math.max(
+        MIN_ELO_SCORE,
+        Math.round(u.eloScore)
+      );
+      if (pendingSet) {
+        pendingSet.add(u.memberId);
+      }
+    });
+
+    localStorage.setItem(MEMBER_ELOS_STORAGE_KEY, JSON.stringify(currentMap));
+    if (pendingSet) {
+      localStorage.setItem(
+        MEMBER_ELOS_PENDING_KEY,
+        JSON.stringify(Array.from(pendingSet))
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearPendingMemberEloIds(memberIds: number[]): void {
+  if (typeof window === "undefined" || memberIds.length === 0) return;
+  try {
+    const pendingSet = readPendingMemberEloIds();
+    memberIds.forEach((id) => pendingSet.delete(id));
+    localStorage.setItem(
+      MEMBER_ELOS_PENDING_KEY,
+      JSON.stringify(Array.from(pendingSet))
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readSessionRecoveredMemberElos(): Map<
+  number,
+  { eloScore: number; grade?: Grade }
+> {
+  const recovered = new Map<number, { eloScore: number; grade?: Grade }>();
+  if (typeof window === "undefined") return recovered;
+
+  try {
+    const snapshots: Array<{
+      updatedAt: number;
+      players: Array<{
+        memberId?: number;
+        isGuest?: boolean;
+        grade?: Grade;
+        eloScore?: number;
+        totalGameCount?: number;
+        wins?: number;
+        losses?: number;
+      }>;
+    }> = [];
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith("dailyminton_session_state_")) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as {
+        updatedAt?: number;
+        players?: Array<{
+          memberId?: number;
+          isGuest?: boolean;
+          grade?: Grade;
+          eloScore?: number;
+          totalGameCount?: number;
+          wins?: number;
+          losses?: number;
+        }>;
+      };
+      if (parsed && Array.isArray(parsed.players)) {
+        snapshots.push({
+          updatedAt: Number(parsed.updatedAt) || 0,
+          players: parsed.players,
+        });
+      }
+    }
+
+    snapshots.sort((a, b) => a.updatedAt - b.updatedAt);
+    snapshots.forEach((snap) => {
+      snap.players.forEach((p) => {
+        const hasPlayed =
+          (Number(p.totalGameCount) || 0) > 0 ||
+          (Number(p.wins) || 0) > 0 ||
+          (Number(p.losses) || 0) > 0;
+        if (
+          !p.isGuest &&
+          typeof p.memberId === "number" &&
+          hasPlayed &&
+          typeof p.eloScore === "number" &&
+          Number.isFinite(p.eloScore)
+        ) {
+          recovered.set(p.memberId, {
+            eloScore: Math.max(MIN_ELO_SCORE, Math.round(p.eloScore)),
+            grade: p.grade,
+          });
+        }
+      });
+    });
+  } catch {
+    // ignore storage errors
+  }
+
+  return recovered;
+}
+
+export function mergeMembersWithDbElos(dbMembers: MemberDto[]): MemberDto[] {
+  const eloMap = readLocalMemberElos();
+  const pendingSet = readPendingMemberEloIds();
+  const sessionRecoveredMap = readSessionRecoveredMemberElos();
+  const recoveredToCache: Array<{ memberId: number; eloScore: number }> = [];
+
+  const merged = dbMembers.map((m) => {
+    const baseElo = GRADE_BASE_ELO[m.grade] ?? 1200;
+    const dbElo =
+      typeof m.eloScore === "number" ? Math.round(m.eloScore) : undefined;
+    const rawLocal = eloMap[String(m.id)];
+    const localElo =
+      typeof rawLocal === "number" ? Math.round(rawLocal) : undefined;
+    const sessionRecovered = sessionRecoveredMap.get(m.id);
+    const sessionElo =
+      sessionRecovered &&
+      (!sessionRecovered.grade || sessionRecovered.grade === m.grade)
+        ? sessionRecovered.eloScore
+        : undefined;
+
+    let chosenScore: number;
+    if (pendingSet.has(m.id) && typeof localElo === "number") {
+      chosenScore = localElo;
+    } else if (
+      typeof localElo === "number" &&
+      localElo !== baseElo &&
+      dbElo === baseElo
+    ) {
+      chosenScore = localElo;
+    } else if (typeof dbElo === "number" && dbElo !== baseElo) {
+      chosenScore = dbElo;
+      if (localElo === undefined || localElo === baseElo) {
+        recoveredToCache.push({ memberId: m.id, eloScore: dbElo });
+      }
+    } else if (typeof sessionElo === "number" && sessionElo !== baseElo) {
+      chosenScore = sessionElo;
+      recoveredToCache.push({ memberId: m.id, eloScore: sessionElo });
+    } else {
+      chosenScore = localElo ?? dbElo ?? baseElo;
+    }
+
+    return {
+      ...m,
+      eloScore: Math.max(MIN_ELO_SCORE, Math.round(chosenScore)),
+    };
+  });
+
+  if (recoveredToCache.length > 0) {
+    saveLocalMemberElos(recoveredToCache, false);
+  }
+
+  return merged;
+}
+
 export const GRADE_BASE_ELO: Record<Grade, number> = {
   S: 1800,
   A: 1700,

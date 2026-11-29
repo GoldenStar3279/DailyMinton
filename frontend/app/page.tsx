@@ -9,10 +9,14 @@ import { MemberListSection } from "@/components/features/home/MemberListSection"
 import { MemberManagementSection } from "@/components/features/home/MemberManagementSection";
 import { ProfileSection } from "@/components/features/home/ProfileSection";
 import {
+  clearPendingMemberEloIds,
   getAgeGroupBonus,
   getAvatarGradientByGender,
   GRADE_BASE_ELO,
+  mergeMembersWithDbElos,
   MIN_ELO_SCORE,
+  readLocalMemberElos,
+  saveLocalMemberElos,
 } from "@/data/membersData";
 import type {
   AgeGroup,
@@ -90,21 +94,16 @@ export default function HomePage() {
         // ignore
       }
 
-      try {
-        const rawElo = localStorage.getItem("dailyminton_member_elos");
-        if (rawElo) {
-          const eloMap = JSON.parse(rawElo) as Record<string, number>;
-          setMembers((prev) =>
-            prev.map((m) => {
-              const savedElo = eloMap[String(m.id)];
-              return typeof savedElo === "number"
-                ? { ...m, eloScore: Math.max(MIN_ELO_SCORE, savedElo) }
-                : m;
-            })
-          );
-        }
-      } catch {
-        // ignore
+      const eloMap = readLocalMemberElos();
+      if (Object.keys(eloMap).length > 0) {
+        setMembers((prev) =>
+          prev.map((m) => {
+            const savedElo = eloMap[String(m.id)];
+            return typeof savedElo === "number"
+              ? { ...m, eloScore: Math.max(MIN_ELO_SCORE, savedElo) }
+              : m;
+          })
+        );
       }
     };
     syncFromStorage();
@@ -149,48 +148,33 @@ export default function HomePage() {
       });
   }, []);
 
-  useEffect(() => {
-    let isMounted = true;
+  const fetchMembersFromDb = useCallback(() => {
     fetch("/api/members", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: MemberDto[] | null) => {
-        if (isMounted && Array.isArray(data) && data.length > 0) {
-          let eloMap: Record<string, number> = {};
-          try {
-            const rawElo = localStorage.getItem("dailyminton_member_elos");
-            if (rawElo) {
-              eloMap = JSON.parse(rawElo) as Record<string, number>;
-            }
-          } catch {
-            // ignore
-          }
-          setMembers(
-            data.map((m) => ({
-              ...m,
-              eloScore: Math.max(
-                MIN_ELO_SCORE,
-                eloMap[String(m.id)] ?? m.eloScore ?? GRADE_BASE_ELO[m.grade]
-              ),
-            }))
-          );
+        if (Array.isArray(data) && data.length > 0) {
+          setMembers(mergeMembersWithDbElos(data));
         }
       })
       .catch(() => {
         // DB 연결 실패 시 기본 시드 유지
       });
+  }, []);
 
+  useEffect(() => {
+    fetchMembersFromDb();
     fetchMeetupsFromDb();
 
     const handleFocusRefresh = () => {
+      fetchMembersFromDb();
       fetchMeetupsFromDb();
     };
     window.addEventListener("focus", handleFocusRefresh);
 
     return () => {
-      isMounted = false;
       window.removeEventListener("focus", handleFocusRefresh);
     };
-  }, [fetchMeetupsFromDb]);
+  }, [fetchMembersFromDb, fetchMeetupsFromDb]);
 
   const handleAddMeetup = useCallback(
     (newMeetup: Omit<MeetupScheduleDto, "id">) => {
@@ -537,19 +521,10 @@ export default function HomePage() {
       }
     ) => {
       if (updates.grade) {
-        try {
-          const rawElo = localStorage.getItem("dailyminton_member_elos");
-          const eloMap: Record<string, number> = rawElo
-            ? (JSON.parse(rawElo) as Record<string, number>)
-            : {};
-          eloMap[String(memberId)] = GRADE_BASE_ELO[updates.grade];
-          localStorage.setItem(
-            "dailyminton_member_elos",
-            JSON.stringify(eloMap)
-          );
-        } catch {
-          // ignore
-        }
+        saveLocalMemberElos(
+          [{ memberId, eloScore: GRADE_BASE_ELO[updates.grade] }],
+          true
+        );
       }
 
       setMembers((prev) =>
@@ -571,9 +546,16 @@ export default function HomePage() {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ memberId, ...updates }),
-      }).catch(() => {
-        // ignore
-      });
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((result: { success?: boolean } | null) => {
+          if (updates.grade && result?.success) {
+            clearPendingMemberEloIds([memberId]);
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
     },
     []
   );

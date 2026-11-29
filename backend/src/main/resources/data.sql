@@ -76,11 +76,4 @@ VALUES
     ('유원상',   '유원상',   '{noop}1234', 'MEMBER', 'MALE',   'D', '30S', 'NONE', 1400.00, TRUE, '2026-09-02 09:00:00+09'),
     ('이정훈',   '이정훈',   '{noop}1234', 'MEMBER', 'MALE',   'D', '30S', 'NONE', 1400.00, TRUE, '2026-10-23 09:00:00+09'),
     ('정연수',   '정연수',   '{noop}1234', 'MEMBER', 'MALE',   'A', '30S', 'NONE', 1700.00, TRUE, '2026-10-30 09:00:00+09')
-ON CONFLICT (login_id) DO UPDATE SET
-    name = EXCLUDED.name,
-    role = EXCLUDED.role,
-    gender = EXCLUDED.gender,
-    grade = EXCLUDED.grade,
-    elo_score = EXCLUDED.elo_score,
-    joined_at = EXCLUDED.joined_at,
-    updated_at = now();
+ON CONFLICT (login_id) DO NOTHING;

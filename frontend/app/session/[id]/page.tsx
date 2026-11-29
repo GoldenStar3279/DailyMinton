@@ -15,10 +15,14 @@ import { Modal } from "@/components/common/Modal";
 import { PlayerBlock } from "@/components/common/PlayerBlock";
 import { ProfileSection } from "@/components/features/home/ProfileSection";
 import {
+  clearPendingMemberEloIds,
+  getAvatarGradientByGender,
   GRADE_BASE_ELO,
   GRADE_SORT_ORDER,
-  getAvatarGradientByGender,
+  mergeMembersWithDbElos,
   MIN_ELO_SCORE,
+  readLocalMemberElos,
+  saveLocalMemberElos,
 } from "@/data/membersData";
 import type {
   AgeGroup,
@@ -278,17 +282,6 @@ function serializeCoreSessionState(
     manualSelectedIds: state.manualSelectedIds,
     decisionLogs: state.decisionLogs ?? [],
   });
-}
-
-function readCachedMemberElos(): Record<string, number> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("dailyminton_member_elos");
-    if (!raw) return {};
-    return JSON.parse(raw) as Record<string, number>;
-  } catch {
-    return {};
-  }
 }
 
 function reconcileSessionPlayersWithDb(
@@ -837,7 +830,9 @@ function SessionMatchContent() {
       ]) => {
         if (!isMounted) return;
 
-        const dbMembers = Array.isArray(membersData) ? membersData : [];
+        const rawDbMembers = Array.isArray(membersData) ? membersData : [];
+        const dbMembers =
+          rawDbMembers.length > 0 ? mergeMembersWithDbElos(rawDbMembers) : [];
         if (dbMembers.length > 0) {
           setClubMembers(dbMembers);
         }
@@ -876,7 +871,7 @@ function SessionMatchContent() {
           ? loadedMeetup.guests || []
           : fallbackMeetup.guests || [];
 
-        const cachedEloMap = readCachedMemberElos();
+        const cachedEloMap = readLocalMemberElos();
         const cachedLogs = readCachedDecisionLogs();
 
         const rawDbState = sessionStateRes?.state ?? null;
@@ -2339,21 +2334,7 @@ function SessionMatchContent() {
     async (eloUpdates: Array<{ memberId: number; eloScore: number }>) => {
       if (eloUpdates.length === 0) return;
 
-      try {
-        const raw = localStorage.getItem("dailyminton_member_elos");
-        const currentMap: Record<string, number> = raw
-          ? (JSON.parse(raw) as Record<string, number>)
-          : {};
-        eloUpdates.forEach((u) => {
-          currentMap[String(u.memberId)] = u.eloScore;
-        });
-        localStorage.setItem(
-          "dailyminton_member_elos",
-          JSON.stringify(currentMap)
-        );
-      } catch {
-        // ignore
-      }
+      saveLocalMemberElos(eloUpdates, true);
 
       setClubMembers((prev) => {
         const updateMap = new Map(
@@ -2365,12 +2346,18 @@ function SessionMatchContent() {
       });
 
       try {
-        await fetch("/api/members", {
+        const res = await fetch("/api/members", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           keepalive: true,
           body: JSON.stringify({ eloUpdates }),
         });
+        if (res.ok) {
+          const result = (await res.json()) as { success?: boolean };
+          if (result?.success) {
+            clearPendingMemberEloIds(eloUpdates.map((u) => u.memberId));
+          }
+        }
       } catch {
         // ignore
       }
@@ -2771,6 +2758,27 @@ function SessionMatchContent() {
       );
     });
   };
+
+  const profileModalMembers = useMemo(() => {
+    const liveEloByMemberId = new Map<number, number>();
+    players.forEach((p) => {
+      if (
+        !p.isGuest &&
+        typeof p.memberId === "number" &&
+        (p.totalGameCount > 0 || p.wins > 0 || p.losses > 0)
+      ) {
+        liveEloByMemberId.set(
+          p.memberId,
+          Math.max(MIN_ELO_SCORE, Math.round(p.eloScore))
+        );
+      }
+    });
+    if (liveEloByMemberId.size === 0) return clubMembers;
+    return clubMembers.map((m) => {
+      const liveElo = liveEloByMemberId.get(m.id);
+      return typeof liveElo === "number" ? { ...m, eloScore: liveElo } : m;
+    });
+  }, [clubMembers, players]);
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#0d0f14] text-zinc-100">
@@ -4349,14 +4357,23 @@ function SessionMatchContent() {
       >
         <div className="max-h-[80vh] overflow-x-hidden overflow-y-auto pr-1">
           <ProfileSection
-            members={clubMembers}
+            members={profileModalMembers}
             onUpdateMemberProfile={(memberId, updates) => {
+              if (updates.grade) {
+                saveLocalMemberElos(
+                  [{ memberId, eloScore: GRADE_BASE_ELO[updates.grade] }],
+                  true
+                );
+              }
               setClubMembers((prev) =>
                 prev.map((m) =>
                   m.id === memberId
                     ? {
                       ...m,
                       ...updates,
+                      ...(updates.grade
+                        ? { eloScore: GRADE_BASE_ELO[updates.grade] }
+                        : {}),
                       avatarGradient: getAvatarGradientByGender(
                         updates.gender ?? m.gender,
                         m.role
@@ -4376,6 +4393,9 @@ function SessionMatchContent() {
                       grade: updates.grade ?? p.grade,
                       ageGroup: updates.ageGroup ?? p.ageGroup,
                       injuryLevel: updates.injuryLevel ?? p.injuryLevel,
+                      ...(updates.grade
+                        ? { eloScore: GRADE_BASE_ELO[updates.grade] }
+                        : {}),
                     }
                     : p
                 )
@@ -4384,9 +4404,16 @@ function SessionMatchContent() {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ memberId, ...updates }),
-              }).catch(() => {
-                // ignore
-              });
+              })
+                .then((res) => (res.ok ? res.json() : null))
+                .then((result: { success?: boolean } | null) => {
+                  if (updates.grade && result?.success) {
+                    clearPendingMemberEloIds([memberId]);
+                  }
+                })
+                .catch(() => {
+                  // ignore
+                });
             }}
             onPreferencesUpdated={(nextMap) => {
               setPreferencesMap(nextMap);

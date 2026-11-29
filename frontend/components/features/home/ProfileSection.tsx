@@ -2,7 +2,11 @@
 
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { GenderBadge } from "@/components/common/GenderBadge";
-import { getAgeGroupBonus, GRADE_BASE_ELO } from "@/data/membersData";
+import {
+  getAgeGroupBonus,
+  GRADE_BASE_ELO,
+  MIN_ELO_SCORE,
+} from "@/data/membersData";
 import type {
   AgeGroup,
   Gender,
@@ -292,7 +296,12 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
   const totalPartnerCount =
     (samePartnerMember ? 1 : 0) + (mixedPartnerMember ? 1 : 0);
 
-  const baseElo = GRADE_BASE_ELO[currentMember.grade] ?? 1200;
+  const baseElo = Math.max(
+    MIN_ELO_SCORE,
+    Math.round(
+      currentMember.eloScore ?? GRADE_BASE_ELO[currentMember.grade] ?? 1200
+    )
+  );
   const ageBonus = getAgeGroupBonus(currentMember.ageGroup);
   const totalRankingScore = baseElo + ageBonus;
 

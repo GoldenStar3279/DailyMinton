@@ -7,6 +7,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { GenderBadge } from "@/components/common/GenderBadge";
@@ -23,6 +24,7 @@ import type {
   AgeGroup,
   Gender,
   Grade,
+  MeetupGuestDto,
   MeetupScheduleDto,
   MemberDto,
   MemberPreferenceDto,
@@ -34,6 +36,7 @@ import type {
   MatchDecisionLogEntry,
   MatchGame,
   MatchQueueFilter,
+  PersistedSessionState,
   PlayerSortOption,
   SessionPlayer,
 } from "@/types/session";
@@ -103,32 +106,6 @@ function buildCourtsFromMeetup(meetup: MeetupScheduleDto): CourtInfo[] {
   });
 }
 
-function createInitialSessionPlayers(meetup: MeetupScheduleDto): SessionPlayer[] {
-  const baseTime = Date.now() - 3600 * 1000;
-
-  return (meetup.guests || []).map((guest, gIdx) => ({
-    id: guest.id < 1_000_000_000 ? 1_000_000_000 + guest.id : guest.id,
-    name: guest.name,
-    nickname: guest.name,
-    isGuest: true,
-    role: "MEMBER",
-    gender: guest.gender,
-    grade: guest.grade,
-    ageGroup: guest.ageGroup,
-    injuryLevel: "NONE",
-    eloScore: GRADE_BASE_ELO[guest.grade],
-    cockSubmitted: false,
-    cockQuantity: 0,
-    status: "ARRIVED",
-    arrivalOrder: gIdx + 1,
-    lastWaitStartedAt: baseTime + gIdx * 60000,
-    totalGameCount: 0,
-    consecutiveGameCount: 0,
-    wins: 0,
-    losses: 0,
-  }));
-}
-
 function resolveInitialMeetup(meetupId: number): MeetupScheduleDto {
   if (typeof window !== "undefined") {
     try {
@@ -168,6 +145,308 @@ function resolveInitialMeetup(meetupId: number): MeetupScheduleDto {
   };
 }
 
+function getSessionStateStorageKey(meetupId: number): string {
+  return `dailyminton_session_state_${meetupId}`;
+}
+
+function normalizeNumberBooleanRecord(raw: unknown): Record<number, boolean> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<number, boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const numKey = Number(k);
+    if (Number.isInteger(numKey) && typeof v === "boolean") {
+      result[numKey] = v;
+    }
+  }
+  return result;
+}
+
+function normalizeNumberAssignmentRecord(
+  raw: unknown
+): Record<number, { currentMatchId: string; assignedOrder: number }> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<
+    number,
+    { currentMatchId: string; assignedOrder: number }
+  > = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const numKey = Number(k);
+    if (
+      Number.isInteger(numKey) &&
+      v &&
+      typeof v === "object" &&
+      typeof (v as { currentMatchId?: unknown }).currentMatchId === "string"
+    ) {
+      const typed = v as { currentMatchId: string; assignedOrder?: unknown };
+      result[numKey] = {
+        currentMatchId: typed.currentMatchId,
+        assignedOrder: Number(typed.assignedOrder) || 1,
+      };
+    }
+  }
+  return result;
+}
+
+function normalizeSessionPlayers(players: SessionPlayer[]): SessionPlayer[] {
+  return players.map((p, idx) => ({
+    ...p,
+    eloScore: Math.max(
+      MIN_ELO_SCORE,
+      Number.isFinite(Number(p.eloScore))
+        ? Number(p.eloScore)
+        : GRADE_BASE_ELO[p.grade]
+    ),
+    arrivalOrder: Number(p.arrivalOrder) || idx + 1,
+    lastWaitStartedAt: Number(p.lastWaitStartedAt) || Date.now(),
+    totalGameCount: Math.max(0, Number(p.totalGameCount) || 0),
+    consecutiveGameCount: Math.max(0, Number(p.consecutiveGameCount) || 0),
+    wins: Math.max(0, Number(p.wins) || 0),
+    losses: Math.max(0, Number(p.losses) || 0),
+    cockQuantity: Math.max(0, Number(p.cockQuantity) || 0),
+  }));
+}
+
+function isValidPersistedSessionState(
+  raw: unknown,
+  meetupId: number
+): raw is PersistedSessionState {
+  if (!raw || typeof raw !== "object") return false;
+  const candidate = raw as Partial<PersistedSessionState>;
+  return (
+    Number(candidate.meetupId) === meetupId &&
+    Number.isFinite(Number(candidate.updatedAt)) &&
+    Array.isArray(candidate.players)
+  );
+}
+
+function readLocalSessionState(
+  meetupId: number
+): PersistedSessionState | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(getSessionStateStorageKey(meetupId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isValidPersistedSessionState(parsed, meetupId)) return null;
+    return {
+      ...parsed,
+      players: normalizeSessionPlayers(parsed.players),
+      courtAssignmentMap: normalizeNumberAssignmentRecord(
+        parsed.courtAssignmentMap
+      ),
+      courtActiveOverrides: normalizeNumberBooleanRecord(
+        parsed.courtActiveOverrides
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalSessionState(snapshot: PersistedSessionState): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(
+      getSessionStateStorageKey(snapshot.meetupId),
+      JSON.stringify(snapshot)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function serializeCoreSessionState(
+  state: Omit<
+    PersistedSessionState,
+    "version" | "updatedAt" | "meetupSnapshot"
+  >
+): string {
+  return JSON.stringify({
+    meetupId: state.meetupId,
+    players: state.players,
+    waitingMatches: state.waitingMatches,
+    activeCourtMatches: state.activeCourtMatches,
+    courtAssignmentMap: state.courtAssignmentMap,
+    courtActiveOverrides: state.courtActiveOverrides,
+    draftMatch: state.draftMatch,
+    dismissedAutoReservationSig: state.dismissedAutoReservationSig,
+    rematchStep: state.rematchStep,
+    confirmedMatchHistory: state.confirmedMatchHistory,
+    hardBlockThresholds: state.hardBlockThresholds,
+    queueFilter: state.queueFilter,
+    playerSort: state.playerSort,
+    manualSelectedIds: state.manualSelectedIds,
+    decisionLogs: state.decisionLogs ?? [],
+  });
+}
+
+function readCachedMemberElos(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem("dailyminton_member_elos");
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+function reconcileSessionPlayersWithDb(
+  basePlayers: SessionPlayer[],
+  dbMemberMap: Map<number, MemberDto>,
+  effectiveParticipantIds: number[],
+  effectiveGuests: MeetupGuestDto[],
+  cachedEloMap: Record<string, number>,
+  preserveSnapshotPlayers: boolean
+): SessionPlayer[] {
+  if (!preserveSnapshotPlayers && basePlayers.length === 0) {
+    const baseTime = Date.now() - 3600 * 1000;
+    const syncedMembers: SessionPlayer[] = effectiveParticipantIds
+      .map((pid) => dbMemberMap.get(pid))
+      .filter((m): m is MemberDto => m !== undefined)
+      .map((m, idx) => ({
+        id: m.id,
+        memberId: m.id,
+        name: m.name,
+        nickname: m.nickname,
+        isGuest: false,
+        role: m.role,
+        gender: m.gender,
+        grade: m.grade,
+        ageGroup: m.ageGroup,
+        injuryLevel: m.injuryLevel ?? "NONE",
+        eloScore: Math.max(
+          MIN_ELO_SCORE,
+          m.eloScore ?? cachedEloMap[String(m.id)] ?? GRADE_BASE_ELO[m.grade]
+        ),
+        cockSubmitted: false,
+        cockQuantity: 0,
+        status: "ARRIVED",
+        arrivalOrder: idx + 1,
+        lastWaitStartedAt: baseTime + idx * 60000,
+        totalGameCount: 0,
+        consecutiveGameCount: 0,
+        wins: 0,
+        losses: 0,
+      }));
+
+    const syncedGuests: SessionPlayer[] = effectiveGuests.map((g, gIdx) => ({
+      id: g.id < 1_000_000_000 ? 1_000_000_000 + g.id : g.id,
+      name: g.name,
+      nickname: g.name,
+      isGuest: true,
+      role: "MEMBER",
+      gender: g.gender,
+      grade: g.grade,
+      ageGroup: g.ageGroup,
+      injuryLevel: "NONE",
+      eloScore: GRADE_BASE_ELO[g.grade],
+      cockSubmitted: false,
+      cockQuantity: 0,
+      status: "ARRIVED",
+      arrivalOrder: syncedMembers.length + gIdx + 1,
+      lastWaitStartedAt: baseTime + (syncedMembers.length + gIdx) * 60000,
+      totalGameCount: 0,
+      consecutiveGameCount: 0,
+      wins: 0,
+      losses: 0,
+    }));
+
+    return [...syncedMembers, ...syncedGuests];
+  }
+
+  // 기존 선수(복원된 스냅샷 또는 진행 중 선수)의 실시간 경기 상태·ELO는 보존하면서 DB 기본 정보만 최신화
+  const updated = basePlayers.map((p) => {
+    if (!p.memberId) return p;
+    const synced = dbMemberMap.get(p.memberId);
+    if (!synced) return p;
+    const isPreGame =
+      p.totalGameCount === 0 && p.wins === 0 && p.losses === 0;
+    return {
+      ...p,
+      name: synced.name,
+      nickname: synced.nickname,
+      role: synced.role,
+      gender: synced.gender,
+      grade: synced.grade,
+      ageGroup: synced.ageGroup,
+      injuryLevel: synced.injuryLevel ?? p.injuryLevel,
+      eloScore: Math.max(
+        MIN_ELO_SCORE,
+        isPreGame
+          ? (synced.eloScore ?? cachedEloMap[String(p.memberId)] ?? p.eloScore)
+          : p.eloScore
+      ),
+    };
+  });
+
+  const existingIds = new Set(
+    updated.filter((p) => !p.isGuest && p.memberId).map((p) => p.memberId!)
+  );
+  const existingGuestNames = new Set(
+    updated.filter((p) => p.isGuest).map((p) => p.name)
+  );
+  const additions: SessionPlayer[] = [];
+
+  effectiveParticipantIds.forEach((pid) => {
+    if (existingIds.has(pid)) return;
+    const m = dbMemberMap.get(pid);
+    if (!m) return;
+    additions.push({
+      id: m.id,
+      memberId: m.id,
+      name: m.name,
+      nickname: m.nickname,
+      isGuest: false,
+      role: m.role,
+      gender: m.gender,
+      grade: m.grade,
+      ageGroup: m.ageGroup,
+      injuryLevel: m.injuryLevel ?? "NONE",
+      eloScore: Math.max(
+        MIN_ELO_SCORE,
+        m.eloScore ?? cachedEloMap[String(m.id)] ?? GRADE_BASE_ELO[m.grade]
+      ),
+      cockSubmitted: false,
+      cockQuantity: 0,
+      status: "ARRIVED",
+      arrivalOrder: updated.length + additions.length + 1,
+      lastWaitStartedAt: Date.now(),
+      totalGameCount: 0,
+      consecutiveGameCount: 0,
+      wins: 0,
+      losses: 0,
+    });
+  });
+
+  effectiveGuests.forEach((g) => {
+    if (existingGuestNames.has(g.name)) return;
+    additions.push({
+      id: g.id < 1_000_000_000 ? 1_000_000_000 + g.id : g.id,
+      name: g.name,
+      nickname: g.name,
+      isGuest: true,
+      role: "MEMBER",
+      gender: g.gender,
+      grade: g.grade,
+      ageGroup: g.ageGroup,
+      injuryLevel: "NONE",
+      eloScore: GRADE_BASE_ELO[g.grade],
+      cockSubmitted: false,
+      cockQuantity: 0,
+      status: "ARRIVED",
+      arrivalOrder: updated.length + additions.length + 1,
+      lastWaitStartedAt: Date.now(),
+      totalGameCount: 0,
+      consecutiveGameCount: 0,
+      wins: 0,
+      losses: 0,
+    });
+  });
+
+  return additions.length > 0 ? [...updated, ...additions] : updated;
+}
+
 function SessionMatchContent() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -175,10 +454,21 @@ function SessionMatchContent() {
   const meetupId = Number(params?.id || 1);
 
   const [dbMeetup, setDbMeetup] = useState<MeetupScheduleDto | null>(null);
+  const [restoredMeetupSnapshot, setRestoredMeetupSnapshot] =
+    useState<MeetupScheduleDto | null>(null);
+  const [hydratedMeetupId, setHydratedMeetupId] = useState<number | null>(null);
+  const isSessionHydrated = hydratedMeetupId === meetupId;
 
-  // DB 정모 정보 -> URL 쿼리 파라미터 -> sessionStorage -> 기본 시드 순으로 정모 및 코트 설정 해석
+  const lastPersistedCoreRef = useRef<string>("");
+  const lastLocalUpdatedAtRef = useRef<number>(0);
+  const latestPersistSnapshotRef = useRef<PersistedSessionState | null>(null);
+  const isDirtyPendingDbRef = useRef<boolean>(false);
+  const dbSaveTimerRef = useRef<number | null>(null);
+
+  // DB 정모 정보 -> 복원 스냅샷 -> URL 쿼리 파라미터 -> sessionStorage -> 기본 시드 순으로 정모 및 코트 설정 해석
   const meetup = useMemo<MeetupScheduleDto>(() => {
-    const base = dbMeetup ?? resolveInitialMeetup(meetupId);
+    const base =
+      dbMeetup ?? restoredMeetupSnapshot ?? resolveInitialMeetup(meetupId);
     const qTitle = searchParams.get("title");
     const qDate = searchParams.get("date");
     const qLocation = searchParams.get("location");
@@ -223,11 +513,9 @@ function SessionMatchContent() {
       plannedCourts,
       participantIds,
     };
-  }, [dbMeetup, meetupId, searchParams]);
+  }, [dbMeetup, restoredMeetupSnapshot, meetupId, searchParams]);
 
-  const [players, setPlayers] = useState<SessionPlayer[]>(() =>
-    createInitialSessionPlayers(meetup)
-  );
+  const [players, setPlayers] = useState<SessionPlayer[]>([]);
   const [clubMembers, setClubMembers] = useState<MemberDto[]>([]);
   const [isAdmin, setIsAdmin] = useState<boolean>(
     () => searchParams.get("role") !== "member"
@@ -260,227 +548,6 @@ function SessionMatchContent() {
     });
   }, [meetup, courtActiveOverrides, courtAssignmentMap]);
 
-  // PostgreSQL(dailyminton/Supabase DB)에서 전체 회원과 정모 참가자·게스트 명단을 동시에 로드하여 Race Condition 없이 동기화
-  useEffect(() => {
-    let isMounted = true;
-
-    Promise.all([
-      fetch("/api/members", { cache: "no-store" })
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null),
-      fetch(`/api/meetups?id=${meetupId}`, { cache: "no-store" })
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null),
-    ]).then(
-      ([membersData, meetupRes]: [
-        MemberDto[] | null,
-        { source?: string; meetups?: MeetupScheduleDto[] } | null,
-      ]) => {
-        if (!isMounted) return;
-
-        const dbMembers = Array.isArray(membersData) ? membersData : [];
-        if (dbMembers.length > 0) {
-          setClubMembers(dbMembers);
-        }
-        const dbMemberMap = new Map<number, MemberDto>();
-        dbMembers.forEach((m) => dbMemberMap.set(m.id, m));
-
-        const loadedMeetup =
-          meetupRes?.source === "db" &&
-            Array.isArray(meetupRes.meetups) &&
-            meetupRes.meetups.length > 0
-            ? meetupRes.meetups[0]
-            : null;
-
-        if (loadedMeetup) {
-          setDbMeetup(loadedMeetup);
-        }
-
-        let cachedEloMap: Record<string, number> = {};
-        try {
-          const rawElo = localStorage.getItem("dailyminton_member_elos");
-          if (rawElo) {
-            cachedEloMap = JSON.parse(rawElo) as Record<string, number>;
-          }
-        } catch {
-          // ignore
-        }
-
-        const effectiveParticipantIds = loadedMeetup
-          ? loadedMeetup.participantIds || []
-          : meetup.participantIds || [];
-        const effectiveGuests = loadedMeetup
-          ? loadedMeetup.guests || []
-          : meetup.guests || [];
-
-        setPlayers((prev) => {
-          const hasActiveProgress = prev.some(
-            (p) =>
-              p.cockSubmitted ||
-              p.status !== "ARRIVED" ||
-              p.totalGameCount > 0
-          );
-
-          if (!hasActiveProgress) {
-            const baseTime = Date.now() - 3600 * 1000;
-            const syncedMembers: SessionPlayer[] = effectiveParticipantIds
-              .map((pid) => dbMemberMap.get(pid))
-              .filter((m): m is MemberDto => m !== undefined)
-              .map((m, idx) => ({
-                id: m.id,
-                memberId: m.id,
-                name: m.name,
-                nickname: m.nickname,
-                isGuest: false,
-                role: m.role,
-                gender: m.gender,
-                grade: m.grade,
-                ageGroup: m.ageGroup,
-                injuryLevel: m.injuryLevel ?? "NONE",
-                eloScore: Math.max(
-                  MIN_ELO_SCORE,
-                  m.eloScore ??
-                    cachedEloMap[String(m.id)] ??
-                    GRADE_BASE_ELO[m.grade]
-                ),
-                cockSubmitted: false,
-                cockQuantity: 0,
-                status: "ARRIVED",
-                arrivalOrder: idx + 1,
-                lastWaitStartedAt: baseTime + idx * 60000,
-                totalGameCount: 0,
-                consecutiveGameCount: 0,
-                wins: 0,
-                losses: 0,
-              }));
-
-            const syncedGuests: SessionPlayer[] = effectiveGuests.map(
-              (g, gIdx) => ({
-                id: g.id < 1_000_000_000 ? 1_000_000_000 + g.id : g.id,
-                name: g.name,
-                nickname: g.name,
-                isGuest: true,
-                role: "MEMBER",
-                gender: g.gender,
-                grade: g.grade,
-                ageGroup: g.ageGroup,
-                injuryLevel: "NONE",
-                eloScore: GRADE_BASE_ELO[g.grade],
-                cockSubmitted: false,
-                cockQuantity: 0,
-                status: "ARRIVED",
-                arrivalOrder: syncedMembers.length + gIdx + 1,
-                lastWaitStartedAt:
-                  baseTime + (syncedMembers.length + gIdx) * 60000,
-                totalGameCount: 0,
-                consecutiveGameCount: 0,
-                wins: 0,
-                losses: 0,
-              })
-            );
-
-            return [...syncedMembers, ...syncedGuests];
-          }
-
-          // 이미 경기 진행 중이면 기존 선수 정보 최신화 + 누락된 회원/게스트만 추가
-          const updated = prev.map((p) => {
-            if (!p.memberId) return p;
-            const synced = dbMemberMap.get(p.memberId);
-            if (!synced) return p;
-            const isPreGame =
-              p.totalGameCount === 0 && p.wins === 0 && p.losses === 0;
-            return {
-              ...p,
-              name: synced.name,
-              nickname: synced.nickname,
-              role: synced.role,
-              gender: synced.gender,
-              grade: synced.grade,
-              ageGroup: synced.ageGroup,
-              injuryLevel: synced.injuryLevel ?? p.injuryLevel,
-              eloScore: isPreGame
-                ? (synced.eloScore ??
-                  cachedEloMap[String(p.memberId)] ??
-                  p.eloScore)
-                : p.eloScore,
-            };
-          });
-
-          const existingIds = new Set(
-            updated.filter((p) => !p.isGuest && p.memberId).map((p) => p.memberId!)
-          );
-          const existingGuestNames = new Set(
-            updated.filter((p) => p.isGuest).map((p) => p.name)
-          );
-          const additions: SessionPlayer[] = [];
-
-          effectiveParticipantIds.forEach((pid) => {
-            if (existingIds.has(pid)) return;
-            const m = dbMemberMap.get(pid);
-            if (!m) return;
-            additions.push({
-              id: m.id,
-              memberId: m.id,
-              name: m.name,
-              nickname: m.nickname,
-              isGuest: false,
-              role: m.role,
-              gender: m.gender,
-              grade: m.grade,
-              ageGroup: m.ageGroup,
-              injuryLevel: "NONE",
-              eloScore:
-                m.eloScore ??
-                cachedEloMap[String(m.id)] ??
-                GRADE_BASE_ELO[m.grade],
-              cockSubmitted: false,
-              cockQuantity: 0,
-              status: "ARRIVED",
-              arrivalOrder: updated.length + additions.length + 1,
-              lastWaitStartedAt: Date.now(),
-              totalGameCount: 0,
-              consecutiveGameCount: 0,
-              wins: 0,
-              losses: 0,
-            });
-          });
-
-          effectiveGuests.forEach((g) => {
-            if (existingGuestNames.has(g.name)) return;
-            additions.push({
-              id: g.id < 1_000_000_000 ? 1_000_000_000 + g.id : g.id,
-              name: g.name,
-              nickname: g.name,
-              isGuest: true,
-              role: "MEMBER",
-              gender: g.gender,
-              grade: g.grade,
-              ageGroup: g.ageGroup,
-              injuryLevel: "NONE",
-              eloScore: GRADE_BASE_ELO[g.grade],
-              cockSubmitted: false,
-              cockQuantity: 0,
-              status: "ARRIVED",
-              arrivalOrder: updated.length + additions.length + 1,
-              lastWaitStartedAt: Date.now(),
-              totalGameCount: 0,
-              consecutiveGameCount: 0,
-              wins: 0,
-              losses: 0,
-            });
-          });
-
-          return additions.length > 0 ? [...updated, ...additions] : updated;
-        });
-      }
-    );
-
-    return () => {
-      isMounted = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meetupId]);
-
   const [draftMatch, setDraftMatch] = useState<MatchGame | null>(null);
   const [dismissedAutoReservationSig, setDismissedAutoReservationSig] =
     useState<string | null>(null);
@@ -507,25 +574,7 @@ function SessionMatchContent() {
     useState<HardBlockPoolThresholds>(DEFAULT_HARD_BLOCK_THRESHOLDS);
 
   // [명세 4번] 90일 보존용 매칭 결정 로그(랜덤 시드, 상위 후보군 및 비용값, 최종 선택 조합)
-  const [decisionLogs, setDecisionLogs] = useState<MatchDecisionLogEntry[]>(
-    () => {
-      if (typeof window !== "undefined") {
-        try {
-          const saved = localStorage.getItem("dailyminton_match_decision_logs");
-          if (saved) {
-            const parsed = JSON.parse(saved) as MatchDecisionLogEntry[];
-            const nowTs = Date.now();
-            return Array.isArray(parsed)
-              ? parsed.filter((entry) => entry.expiresAtTimestamp > nowTs)
-              : [];
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return [];
-    }
-  );
+  const [decisionLogs, setDecisionLogs] = useState<MatchDecisionLogEntry[]>([]);
   const [isDecisionLogModalOpen, setIsDecisionLogModalOpen] = useState(false);
 
   // 선수현황 검색 및 정렬 상태
@@ -559,23 +608,29 @@ function SessionMatchContent() {
   // 회원별 희망 파트너(남복/여복 1명, 혼복 1명) 및 기피 인원(최대 3명) 실시간 맵
   const [preferencesMap, setPreferencesMap] = useState<
     Record<number, MemberPreferenceDto>
-  >(() => {
-    if (typeof window !== "undefined") {
+  >({});
+
+  // 로컬 캐시 및 DB에서 전체 회원의 최신 파트너/기피 설정 로드
+  useEffect(() => {
+    let isMounted = true;
+    queueMicrotask(() => {
+      if (!isMounted) return;
       try {
         const cached = localStorage.getItem("dailyminton_preferences");
         if (cached) {
-          return JSON.parse(cached) as Record<number, MemberPreferenceDto>;
+          const parsed = JSON.parse(cached) as Record<
+            number,
+            MemberPreferenceDto
+          >;
+          if (parsed && typeof parsed === "object") {
+            setPreferencesMap((prev) => ({ ...parsed, ...prev }));
+          }
         }
       } catch {
         // ignore
       }
-    }
-    return {};
-  });
+    });
 
-  // DB에서 전체 회원의 최신 파트너/기피 설정 로드
-  useEffect(() => {
-    let isMounted = true;
     fetch("/api/preferences", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: Record<number, MemberPreferenceDto> | null) => {
@@ -589,6 +644,447 @@ function SessionMatchContent() {
       isMounted = false;
     };
   }, []);
+
+  const flushSessionStateToDb = useCallback(
+    async (snapshot: PersistedSessionState | null) => {
+      if (!snapshot) return;
+      isDirtyPendingDbRef.current = false;
+      try {
+        await fetch("/api/session-state", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({
+            meetupId: snapshot.meetupId,
+            state: snapshot,
+          }),
+        });
+      } catch {
+        // DB 연결 실패 시 로컬 저장소 상태 유지
+      }
+    },
+    []
+  );
+
+  // 새로고침·재방문 시에도 경기 진행 상태(참가자 상태·코트·대기열·매칭기록·ELO 등)를 localStorage 및 PostgreSQL DB에서 복원
+  useEffect(() => {
+    let isMounted = true;
+    let adoptedSnapshotAt = 0;
+
+    const readCachedDecisionLogs = (): MatchDecisionLogEntry[] => {
+      try {
+        const saved = localStorage.getItem("dailyminton_match_decision_logs");
+        if (!saved) return [];
+        const parsed = JSON.parse(saved) as MatchDecisionLogEntry[];
+        const nowTs = Date.now();
+        return Array.isArray(parsed)
+          ? parsed.filter((entry) => entry.expiresAtTimestamp > nowTs)
+          : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const mergeLogs = (
+      baseLogs: MatchDecisionLogEntry[],
+      extraLogs: MatchDecisionLogEntry[]
+    ): MatchDecisionLogEntry[] => {
+      const nowTs = Date.now();
+      const map = new Map<string, MatchDecisionLogEntry>();
+      [...baseLogs, ...extraLogs].forEach((entry) => {
+        if (entry && entry.expiresAtTimestamp > nowTs && !map.has(entry.id)) {
+          map.set(entry.id, entry);
+        }
+      });
+      return Array.from(map.values())
+        .sort((a, b) => b.createdTimestamp - a.createdTimestamp)
+        .slice(0, 100);
+    };
+
+    const applySnapshot = (
+      snap: PersistedSessionState,
+      resolvedPlayers: SessionPlayer[],
+      cachedLogs: MatchDecisionLogEntry[],
+      syncPersistedFingerprint: boolean
+    ) => {
+      const nextWaiting = Array.isArray(snap.waitingMatches)
+        ? snap.waitingMatches
+        : [];
+      const nextActive = Array.isArray(snap.activeCourtMatches)
+        ? snap.activeCourtMatches
+        : [];
+      const nextAssignments = normalizeNumberAssignmentRecord(
+        snap.courtAssignmentMap
+      );
+      const nextOverrides = normalizeNumberBooleanRecord(
+        snap.courtActiveOverrides
+      );
+      const nextDraft = snap.draftMatch ?? null;
+      const nextDismissed = snap.dismissedAutoReservationSig ?? null;
+      const nextRematchStep =
+        typeof snap.rematchStep === "number" &&
+        Number.isFinite(snap.rematchStep)
+          ? snap.rematchStep
+          : 0;
+      const nextHistory = Array.isArray(snap.confirmedMatchHistory)
+        ? snap.confirmedMatchHistory
+        : [];
+      const nextThresholds =
+        snap.hardBlockThresholds ?? DEFAULT_HARD_BLOCK_THRESHOLDS;
+      const nextQueueFilter = snap.queueFilter ?? "ALL";
+      const nextPlayerSort = snap.playerSort ?? "WAIT_ORDER";
+      const nextManualIds = Array.isArray(snap.manualSelectedIds)
+        ? snap.manualSelectedIds
+        : [];
+      const nextLogs = mergeLogs(snap.decisionLogs ?? [], cachedLogs);
+
+      setPlayers(resolvedPlayers);
+      setWaitingMatches(nextWaiting);
+      setActiveCourtMatches(nextActive);
+      setCourtAssignmentMap(nextAssignments);
+      setCourtActiveOverrides(nextOverrides);
+      setDraftMatch(nextDraft);
+      setDismissedAutoReservationSig(nextDismissed);
+      setRematchStep(nextRematchStep);
+      setConfirmedMatchHistory(nextHistory);
+      setHardBlockThresholds(nextThresholds);
+      setQueueFilter(nextQueueFilter);
+      setPlayerSort(nextPlayerSort);
+      setManualSelectedIds(nextManualIds);
+      setDecisionLogs(nextLogs);
+      if (snap.meetupSnapshot) {
+        setRestoredMeetupSnapshot(snap.meetupSnapshot);
+      }
+
+      if (syncPersistedFingerprint) {
+        lastPersistedCoreRef.current = serializeCoreSessionState({
+          meetupId,
+          players: resolvedPlayers,
+          waitingMatches: nextWaiting,
+          activeCourtMatches: nextActive,
+          courtAssignmentMap: nextAssignments,
+          courtActiveOverrides: nextOverrides,
+          draftMatch: nextDraft,
+          dismissedAutoReservationSig: nextDismissed,
+          rematchStep: nextRematchStep,
+          confirmedMatchHistory: nextHistory,
+          hardBlockThresholds: nextThresholds,
+          queueFilter: nextQueueFilter,
+          playerSort: nextPlayerSort,
+          manualSelectedIds: nextManualIds,
+          decisionLogs: nextLogs,
+        });
+      } else {
+        lastPersistedCoreRef.current = "";
+      }
+
+      lastLocalUpdatedAtRef.current = snap.updatedAt;
+      adoptedSnapshotAt = snap.updatedAt;
+
+      const normalizedSnapshot: PersistedSessionState = {
+        version: 1,
+        meetupId,
+        updatedAt: snap.updatedAt,
+        players: resolvedPlayers,
+        waitingMatches: nextWaiting,
+        activeCourtMatches: nextActive,
+        courtAssignmentMap: nextAssignments,
+        courtActiveOverrides: nextOverrides,
+        draftMatch: nextDraft,
+        dismissedAutoReservationSig: nextDismissed,
+        rematchStep: nextRematchStep,
+        confirmedMatchHistory: nextHistory,
+        hardBlockThresholds: nextThresholds,
+        queueFilter: nextQueueFilter,
+        playerSort: nextPlayerSort,
+        manualSelectedIds: nextManualIds,
+        decisionLogs: nextLogs,
+        meetupSnapshot: snap.meetupSnapshot,
+      };
+      latestPersistSnapshotRef.current = normalizedSnapshot;
+      writeLocalSessionState(normalizedSnapshot);
+    };
+
+    // 1) localStorage에 저장된 최신 세션 상태가 있으면 페인트 직전에 즉시 복원
+    queueMicrotask(() => {
+      if (!isMounted) return;
+      const cachedLogs = readCachedDecisionLogs();
+      const localSnapshot = readLocalSessionState(meetupId);
+      if (localSnapshot) {
+        applySnapshot(localSnapshot, localSnapshot.players, cachedLogs, true);
+        setHydratedMeetupId(meetupId);
+      } else if (cachedLogs.length > 0) {
+        setDecisionLogs(cachedLogs);
+      }
+    });
+
+    // 2) PostgreSQL(dailyminton/Supabase DB)에서 회원 · 정모 · 세션 실시간 상태를 병렬 로드 후 병합
+    Promise.all([
+      fetch("/api/members", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch(`/api/meetups?id=${meetupId}`, { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch(`/api/session-state?meetupId=${meetupId}`, { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+    ]).then(
+      ([membersData, meetupRes, sessionStateRes]: [
+        MemberDto[] | null,
+        { source?: string; meetups?: MeetupScheduleDto[] } | null,
+        { source?: string; state?: PersistedSessionState | null } | null,
+      ]) => {
+        if (!isMounted) return;
+
+        const dbMembers = Array.isArray(membersData) ? membersData : [];
+        if (dbMembers.length > 0) {
+          setClubMembers(dbMembers);
+        }
+        const dbMemberMap = new Map<number, MemberDto>();
+        dbMembers.forEach((m) => dbMemberMap.set(m.id, m));
+
+        const loadedMeetup =
+          meetupRes?.source === "db" &&
+          Array.isArray(meetupRes.meetups) &&
+          meetupRes.meetups.length > 0
+            ? meetupRes.meetups[0]
+            : null;
+
+        if (loadedMeetup) {
+          setDbMeetup(loadedMeetup);
+        }
+
+        const fallbackMeetup = resolveInitialMeetup(meetupId);
+        const urlSearch =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search)
+            : null;
+        const qParticipants = urlSearch?.get("participants");
+        const fallbackParticipantIds =
+          qParticipants && qParticipants.trim().length > 0
+            ? qParticipants
+                .split(",")
+                .map((s) => Number(s.trim()))
+                .filter((n) => Number.isInteger(n) && n > 0)
+            : fallbackMeetup.participantIds || [];
+
+        const effectiveParticipantIds = loadedMeetup
+          ? loadedMeetup.participantIds || []
+          : fallbackParticipantIds;
+        const effectiveGuests = loadedMeetup
+          ? loadedMeetup.guests || []
+          : fallbackMeetup.guests || [];
+
+        const cachedEloMap = readCachedMemberElos();
+        const cachedLogs = readCachedDecisionLogs();
+
+        const rawDbState = sessionStateRes?.state ?? null;
+        const dbSnapshot: PersistedSessionState | null =
+          isValidPersistedSessionState(rawDbState, meetupId)
+            ? {
+                ...rawDbState,
+                players: normalizeSessionPlayers(rawDbState.players),
+                courtAssignmentMap: normalizeNumberAssignmentRecord(
+                  rawDbState.courtAssignmentMap
+                ),
+                courtActiveOverrides: normalizeNumberBooleanRecord(
+                  rawDbState.courtActiveOverrides
+                ),
+              }
+            : null;
+
+        const latestLocalTimestamp = Math.max(
+          adoptedSnapshotAt,
+          lastLocalUpdatedAtRef.current
+        );
+        const shouldAdoptDbSnapshot =
+          dbSnapshot !== null && dbSnapshot.updatedAt > latestLocalTimestamp;
+
+        if (shouldAdoptDbSnapshot && dbSnapshot) {
+          const reconciledPlayers = reconcileSessionPlayersWithDb(
+            dbSnapshot.players,
+            dbMemberMap,
+            effectiveParticipantIds,
+            effectiveGuests,
+            cachedEloMap,
+            true
+          );
+          const hasReconciledDiff =
+            JSON.stringify(reconciledPlayers) !==
+            JSON.stringify(dbSnapshot.players);
+          applySnapshot(
+            {
+              ...dbSnapshot,
+              meetupSnapshot:
+                loadedMeetup ?? dbSnapshot.meetupSnapshot ?? fallbackMeetup,
+            },
+            reconciledPlayers,
+            cachedLogs,
+            !hasReconciledDiff
+          );
+          setHydratedMeetupId(meetupId);
+          return;
+        }
+
+        if (latestLocalTimestamp > 0) {
+          // 로컬 스냅샷(또는 이미 발생한 사용자 조작)이 DB보다 최신이면 현재 진행 상태를 유지하며 회원 메타정보/신규 참가자만 병합
+          setPlayers((prev) =>
+            reconcileSessionPlayersWithDb(
+              prev,
+              dbMemberMap,
+              effectiveParticipantIds,
+              effectiveGuests,
+              cachedEloMap,
+              true
+            )
+          );
+          if (
+            dbSnapshot === null &&
+            latestPersistSnapshotRef.current &&
+            !isDirtyPendingDbRef.current
+          ) {
+            void flushSessionStateToDb(latestPersistSnapshotRef.current);
+          }
+          setHydratedMeetupId(meetupId);
+          return;
+        }
+
+        // 로컬·DB 모두 저장된 운영 스냅샷이 없는 최초 입장 시 정모 참가자 명단으로 초기화
+        const initialPlayers = reconcileSessionPlayersWithDb(
+          [],
+          dbMemberMap,
+          effectiveParticipantIds,
+          effectiveGuests,
+          cachedEloMap,
+          false
+        );
+        lastPersistedCoreRef.current = serializeCoreSessionState({
+          meetupId,
+          players: initialPlayers,
+          waitingMatches: [],
+          activeCourtMatches: [],
+          courtAssignmentMap: {},
+          courtActiveOverrides: {},
+          draftMatch: null,
+          dismissedAutoReservationSig: null,
+          rematchStep: 0,
+          confirmedMatchHistory: [],
+          hardBlockThresholds: DEFAULT_HARD_BLOCK_THRESHOLDS,
+          queueFilter: "ALL",
+          playerSort: "WAIT_ORDER",
+          manualSelectedIds: [],
+          decisionLogs: cachedLogs,
+        });
+        setPlayers(initialPlayers);
+        setHydratedMeetupId(meetupId);
+      }
+    );
+
+    return () => {
+      isMounted = false;
+    };
+  }, [meetupId, flushSessionStateToDb]);
+
+  // 세션 상태 변경 시 즉시 localStorage에 저장하고 PostgreSQL DB에도 비동기 동기화
+  useEffect(() => {
+    if (!isSessionHydrated) return;
+
+    const coreInput = {
+      meetupId,
+      players,
+      waitingMatches,
+      activeCourtMatches,
+      courtAssignmentMap,
+      courtActiveOverrides,
+      draftMatch,
+      dismissedAutoReservationSig,
+      rematchStep,
+      confirmedMatchHistory,
+      hardBlockThresholds,
+      queueFilter,
+      playerSort,
+      manualSelectedIds,
+      decisionLogs,
+    };
+
+    const nextCore = serializeCoreSessionState(coreInput);
+    if (nextCore === lastPersistedCoreRef.current) {
+      return;
+    }
+
+    const nowTs = Date.now();
+    const snapshot: PersistedSessionState = {
+      version: 1,
+      updatedAt: nowTs,
+      ...coreInput,
+      meetupSnapshot: meetup,
+    };
+
+    lastPersistedCoreRef.current = nextCore;
+    lastLocalUpdatedAtRef.current = nowTs;
+    latestPersistSnapshotRef.current = snapshot;
+    isDirtyPendingDbRef.current = true;
+
+    writeLocalSessionState(snapshot);
+
+    if (dbSaveTimerRef.current !== null) {
+      window.clearTimeout(dbSaveTimerRef.current);
+    }
+    dbSaveTimerRef.current = window.setTimeout(() => {
+      dbSaveTimerRef.current = null;
+      void flushSessionStateToDb(latestPersistSnapshotRef.current);
+    }, 350);
+  }, [
+    isSessionHydrated,
+    meetupId,
+    meetup,
+    players,
+    waitingMatches,
+    activeCourtMatches,
+    courtAssignmentMap,
+    courtActiveOverrides,
+    draftMatch,
+    dismissedAutoReservationSig,
+    rematchStep,
+    confirmedMatchHistory,
+    hardBlockThresholds,
+    queueFilter,
+    playerSort,
+    manualSelectedIds,
+    decisionLogs,
+    flushSessionStateToDb,
+  ]);
+
+  // 새로고침·탭 닫기·홈 이동 직전 아직 DB로 전송되지 않은 최신 상태를 keepalive로 즉시 플러시
+  useEffect(() => {
+    const flushIfPending = () => {
+      if (dbSaveTimerRef.current !== null) {
+        window.clearTimeout(dbSaveTimerRef.current);
+        dbSaveTimerRef.current = null;
+      }
+      if (isDirtyPendingDbRef.current && latestPersistSnapshotRef.current) {
+        void flushSessionStateToDb(latestPersistSnapshotRef.current);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushIfPending();
+      }
+    };
+
+    window.addEventListener("pagehide", flushIfPending);
+    window.addEventListener("beforeunload", flushIfPending);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener("pagehide", flushIfPending);
+      window.removeEventListener("beforeunload", flushIfPending);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      flushIfPending();
+    };
+  }, [flushSessionStateToDb]);
 
   const [guestForm, setGuestForm] = useState({
     name: "",
@@ -703,7 +1199,8 @@ function SessionMatchContent() {
     [players]
   );
 
-  const isAdminVacuumDetected = availableAdminsOutsideCourt.length === 0;
+  const isAdminVacuumDetected =
+    isSessionHydrated && availableAdminsOutsideCourt.length === 0;
 
   // [명세 3번] 대기 풀(대기+휴식 포함 매칭 가능 인원) 전체 인원수 계산 (12명 미만 1경기 축소, 8명 미만 하드블록 해제용)
   const activeEligiblePoolSize = useMemo(
@@ -722,6 +1219,7 @@ function SessionMatchContent() {
 
   // 선수현황이 3인 이하이고 코트에 진행 인원이 있을 때 자동으로 생성되는 예약매칭 제안(Draft)
   const autoReservationDraft = useMemo<MatchGame | null>(() => {
+    if (!isSessionHydrated) return null;
     if (!isReservationModeActive) return null;
     if (waitingMatches.some((m) => m.isReservedMatch)) return null;
     if (
@@ -742,6 +1240,7 @@ function SessionMatchContent() {
       hardBlockThresholds
     );
   }, [
+    isSessionHydrated,
     isReservationModeActive,
     waitingMatches,
     dismissedAutoReservationSig,
@@ -1836,6 +2335,49 @@ function SessionMatchContent() {
     [activeCourtMatches]
   );
 
+  const syncMemberElosToStorageAndDb = useCallback(
+    async (eloUpdates: Array<{ memberId: number; eloScore: number }>) => {
+      if (eloUpdates.length === 0) return;
+
+      try {
+        const raw = localStorage.getItem("dailyminton_member_elos");
+        const currentMap: Record<string, number> = raw
+          ? (JSON.parse(raw) as Record<string, number>)
+          : {};
+        eloUpdates.forEach((u) => {
+          currentMap[String(u.memberId)] = u.eloScore;
+        });
+        localStorage.setItem(
+          "dailyminton_member_elos",
+          JSON.stringify(currentMap)
+        );
+      } catch {
+        // ignore
+      }
+
+      setClubMembers((prev) => {
+        const updateMap = new Map(
+          eloUpdates.map((u) => [u.memberId, u.eloScore])
+        );
+        return prev.map((m) =>
+          updateMap.has(m.id) ? { ...m, eloScore: updateMap.get(m.id) } : m
+        );
+      });
+
+      try {
+        await fetch("/api/members", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({ eloUpdates }),
+        });
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
   const handleFinishCourtMatch = useCallback(
     (matchId: string, winningTeam: "A" | "B" | null) => {
       const match = activeCourtMatches.find((m) => m.id === matchId);
@@ -1849,6 +2391,40 @@ function SessionMatchContent() {
         : { deltaA: 0, deltaB: 0 };
 
       const nowTs = Date.now();
+
+      if (winningTeam !== null) {
+        const participantEloUpdates: Array<{
+          memberId: number;
+          eloScore: number;
+        }> = [];
+        match.teamA.forEach((pid) => {
+          const p = playerMap.get(pid);
+          if (p && !p.isGuest && typeof p.memberId === "number") {
+            participantEloUpdates.push({
+              memberId: p.memberId,
+              eloScore: Math.max(
+                MIN_ELO_SCORE,
+                Math.round(p.eloScore + deltaA)
+              ),
+            });
+          }
+        });
+        match.teamB.forEach((pid) => {
+          const p = playerMap.get(pid);
+          if (p && !p.isGuest && typeof p.memberId === "number") {
+            participantEloUpdates.push({
+              memberId: p.memberId,
+              eloScore: Math.max(
+                MIN_ELO_SCORE,
+                Math.round(p.eloScore + deltaB)
+              ),
+            });
+          }
+        });
+        if (participantEloUpdates.length > 0) {
+          void syncMemberElosToStorageAndDb(participantEloUpdates);
+        }
+      }
 
       setPlayers((prev) =>
         prev.map((p) => {
@@ -1891,7 +2467,7 @@ function SessionMatchContent() {
         return next;
       });
     },
-    [activeCourtMatches]
+    [activeCourtMatches, playerMap, syncMemberElosToStorageAndDb]
   );
 
   const handleToggleCourtActive = useCallback(
@@ -1966,6 +2542,7 @@ function SessionMatchContent() {
       fetch("/api/meetups", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
+        keepalive: true,
         body: JSON.stringify({
           action: "sync_session_players",
           meetupId,
@@ -2068,53 +2645,27 @@ function SessionMatchContent() {
         eloScore: Math.max(MIN_ELO_SCORE, Math.round(p.eloScore)),
       }));
 
-    if (eloUpdates.length === 0) return;
-
-    try {
-      const raw = localStorage.getItem("dailyminton_member_elos");
-      const currentMap: Record<string, number> = raw
-        ? (JSON.parse(raw) as Record<string, number>)
-        : {};
-      eloUpdates.forEach((u) => {
-        currentMap[String(u.memberId)] = u.eloScore;
-      });
-      localStorage.setItem(
-        "dailyminton_member_elos",
-        JSON.stringify(currentMap)
-      );
-    } catch {
-      // ignore
-    }
-
-    setClubMembers((prev) => {
-      const updateMap = new Map(
-        eloUpdates.map((u) => [u.memberId, u.eloScore])
-      );
-      return prev.map((m) =>
-        updateMap.has(m.id) ? { ...m, eloScore: updateMap.get(m.id) } : m
-      );
-    });
-
-    try {
-      await fetch("/api/members", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ eloUpdates }),
-      });
-    } catch {
-      // ignore
-    }
-  }, [players]);
+    await syncMemberElosToStorageAndDb(eloUpdates);
+  }, [players, syncMemberElosToStorageAndDb]);
 
   const handleOpenEndSessionModal = useCallback(() => {
     setIsEndSessionModalOpen(true);
   }, []);
 
   const handleFinalizeAndGoHome = useCallback(async () => {
-    await persistFinalEloRatings();
+    if (dbSaveTimerRef.current !== null) {
+      window.clearTimeout(dbSaveTimerRef.current);
+      dbSaveTimerRef.current = null;
+    }
+    await Promise.all([
+      persistFinalEloRatings(),
+      isDirtyPendingDbRef.current && latestPersistSnapshotRef.current
+        ? flushSessionStateToDb(latestPersistSnapshotRef.current)
+        : Promise.resolve(),
+    ]);
     setIsEndSessionModalOpen(false);
     router.push("/");
-  }, [persistFinalEloRatings, router]);
+  }, [persistFinalEloRatings, flushSessionStateToDb, router]);
 
   // 혼복(MIXED_DOUBLE)일 때만 남성 +200 보정 평균을 계산하고, 남복/여복일 때는 원래 ELO 평균을 계산하는 헬퍼
   const computeLiveTeamAvg = useCallback(

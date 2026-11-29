@@ -1,4 +1,5 @@
 import type {
+  AgeGroup,
   Gender,
   Grade,
   MeetupScheduleDto,
@@ -10,6 +11,23 @@ import type {
  * ELO 최저 레이팅 점수 (900점 미만으로는 하락하지 않도록 보장)
  */
 export const MIN_ELO_SCORE = 900;
+
+/**
+ * 연령대별 랭킹 가점 테이블 (70대 이상 0점 기준, 한 구간 낮아질수록 +50점)
+ */
+export const AGE_GROUP_BONUS: Record<AgeGroup, number> = {
+  UNDER_10: 300,
+  "20S": 250,
+  "30S": 200,
+  "40S": 150,
+  "50S": 100,
+  "60S": 50,
+  OVER_70: 0,
+};
+
+export function getAgeGroupBonus(ageGroup: AgeGroup): number {
+  return AGE_GROUP_BONUS[ageGroup] ?? 0;
+}
 
 export const GRADE_BASE_ELO: Record<Grade, number> = {
   S: 1800,

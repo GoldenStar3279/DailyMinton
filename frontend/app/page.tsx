@@ -9,8 +9,9 @@ import { MemberListSection } from "@/components/features/home/MemberListSection"
 import { MemberManagementSection } from "@/components/features/home/MemberManagementSection";
 import { ProfileSection } from "@/components/features/home/ProfileSection";
 import {
-  GRADE_BASE_ELO,
+  getAgeGroupBonus,
   getAvatarGradientByGender,
+  GRADE_BASE_ELO,
   MIN_ELO_SCORE,
 } from "@/data/membersData";
 import type {
@@ -659,8 +660,16 @@ export default function HomePage() {
 
   const rankedMembers = useMemo(() => {
     return [...members].sort((a, b) => {
-      const scoreA = (a.eloScore ?? GRADE_BASE_ELO[a.grade]) + 200;
-      const scoreB = (b.eloScore ?? GRADE_BASE_ELO[b.grade]) + 200;
+      const eloA = Math.max(
+        MIN_ELO_SCORE,
+        Math.round(a.eloScore ?? GRADE_BASE_ELO[a.grade])
+      );
+      const eloB = Math.max(
+        MIN_ELO_SCORE,
+        Math.round(b.eloScore ?? GRADE_BASE_ELO[b.grade])
+      );
+      const scoreA = eloA + getAgeGroupBonus(a.ageGroup);
+      const scoreB = eloB + getAgeGroupBonus(b.ageGroup);
       if (scoreB !== scoreA) return scoreB - scoreA;
       return a.name.localeCompare(b.name, "ko");
     });
@@ -795,7 +804,8 @@ export default function HomePage() {
                   MIN_ELO_SCORE,
                   Math.round(member.eloScore ?? GRADE_BASE_ELO[member.grade])
                 );
-                const rankingScore = eloScore + 200;
+                const ageBonus = getAgeGroupBonus(member.ageGroup);
+                const rankingScore = eloScore + ageBonus;
                 return (
                   <li
                     key={member.id}
@@ -832,7 +842,7 @@ export default function HomePage() {
                         {rankingScore.toLocaleString()}점
                       </div>
                       <div className="text-[11px] text-zinc-500">
-                        ELO {eloScore} + 가점 200
+                        ELO {eloScore} + 가점 {ageBonus}
                       </div>
                     </div>
                   </li>

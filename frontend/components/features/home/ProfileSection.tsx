@@ -2,7 +2,7 @@
 
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { GenderBadge } from "@/components/common/GenderBadge";
-import { GRADE_BASE_ELO } from "@/data/membersData";
+import { getAgeGroupBonus, GRADE_BASE_ELO } from "@/data/membersData";
 import type {
   AgeGroup,
   Gender,
@@ -30,16 +30,6 @@ interface ProfileSectionProps {
     allPrefs: Record<number, MemberPreferenceDto>
   ) => void;
 }
-
-const AGE_BONUS_MAP: Record<AgeGroup, number> = {
-  UNDER_10: 300,
-  "20S": 250,
-  "30S": 200,
-  "40S": 150,
-  "50S": 100,
-  "60S": 50,
-  OVER_70: 0,
-};
 
 /**
  * 모든 회원이 접근 가능한 프로필 컴포넌트 (메인 화면 프로필 탭 & 경기 진행 중 프로필 설정 모달 공용)
@@ -303,7 +293,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
     (samePartnerMember ? 1 : 0) + (mixedPartnerMember ? 1 : 0);
 
   const baseElo = GRADE_BASE_ELO[currentMember.grade] ?? 1200;
-  const ageBonus = AGE_BONUS_MAP[currentMember.ageGroup] ?? 200;
+  const ageBonus = getAgeGroupBonus(currentMember.ageGroup);
   const totalRankingScore = baseElo + ageBonus;
 
   const handleSelectSamePartner = (partnerId: number | null) => {

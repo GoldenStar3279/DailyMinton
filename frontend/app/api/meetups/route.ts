@@ -578,6 +578,13 @@ export async function DELETE(request: Request) {
     const pool = getDbPool();
     await ensureMeetupSchema(pool);
     await pool.query("DELETE FROM sessions WHERE id = $1;", [meetupId]);
+    await pool
+      .query("DELETE FROM session_live_states WHERE meetup_id = $1;", [
+        meetupId,
+      ])
+      .catch(() => {
+        // session_live_states 테이블이 아직 생성되지 않은 경우 무시
+      });
 
     return NextResponse.json({ success: true, meetupId });
   } catch (err) {

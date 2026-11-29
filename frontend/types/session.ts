@@ -1,4 +1,10 @@
-import type { AgeGroup, Gender, Grade, MemberRole } from "./home";
+import type {
+  AgeGroup,
+  Gender,
+  Grade,
+  MeetupScheduleDto,
+  MemberRole,
+} from "./home";
 
 export type ParticipantStatus =
   | "ARRIVED" // 정모 참석예정자 (콕 미제출 / 대기 진입 전)
@@ -115,4 +121,28 @@ export interface CourtInfo {
   isActive: boolean;
   currentMatchId?: string;
   assignedOrder?: number;
+}
+
+export interface PersistedSessionState {
+  version: 1;
+  meetupId: number;
+  updatedAt: number;
+  players: SessionPlayer[];
+  waitingMatches: MatchGame[];
+  activeCourtMatches: MatchGame[];
+  courtAssignmentMap: Record<
+    number,
+    { currentMatchId: string; assignedOrder: number }
+  >;
+  courtActiveOverrides: Record<number, boolean>;
+  draftMatch: MatchGame | null;
+  dismissedAutoReservationSig: string | null;
+  rematchStep: number;
+  confirmedMatchHistory: ConfirmedMatchHistoryEntry[];
+  hardBlockThresholds: HardBlockPoolThresholds;
+  queueFilter: MatchQueueFilter;
+  playerSort: PlayerSortOption;
+  manualSelectedIds: number[];
+  decisionLogs?: MatchDecisionLogEntry[];
+  meetupSnapshot?: MeetupScheduleDto;
 }

@@ -658,20 +658,36 @@ export default function HomePage() {
   };
 
   const rankedMembers = useMemo(() => {
-    return [...members].sort((a, b) => {
-      const eloA = Math.max(
+    const enriched = members.map((member) => {
+      const eloScore = Math.max(
         MIN_ELO_SCORE,
-        Math.round(a.eloScore ?? GRADE_BASE_ELO[a.grade])
+        Math.round(member.eloScore ?? GRADE_BASE_ELO[member.grade])
       );
-      const eloB = Math.max(
-        MIN_ELO_SCORE,
-        Math.round(b.eloScore ?? GRADE_BASE_ELO[b.grade])
-      );
-      const scoreA = eloA + getAgeGroupBonus(a.ageGroup);
-      const scoreB = eloB + getAgeGroupBonus(b.ageGroup);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      return a.name.localeCompare(b.name, "ko");
+      const ageBonus = getAgeGroupBonus(member.ageGroup);
+      return {
+        member,
+        eloScore,
+        ageBonus,
+        rankingScore: eloScore + ageBonus,
+      };
     });
+
+    enriched.sort((a, b) => {
+      if (b.rankingScore !== a.rankingScore) {
+        return b.rankingScore - a.rankingScore;
+      }
+      return a.member.name.localeCompare(b.member.name, "ko");
+    });
+
+    const withRank: Array<(typeof enriched)[number] & { rank: number }> = [];
+    for (let idx = 0; idx < enriched.length; idx++) {
+      const item = enriched[idx];
+      const prev = idx > 0 ? withRank[idx - 1] : null;
+      const rank =
+        prev && prev.rankingScore === item.rankingScore ? prev.rank : idx + 1;
+      withRank.push({ ...item, rank });
+    }
+    return withRank;
   }, [members]);
 
   const visibleTabs = useMemo<MainTabType[]>(
@@ -798,55 +814,52 @@ export default function HomePage() {
             </div>
 
             <ul className="space-y-2.5">
-              {rankedMembers.map((member, index) => {
-                const eloScore = Math.max(
-                  MIN_ELO_SCORE,
-                  Math.round(member.eloScore ?? GRADE_BASE_ELO[member.grade])
-                );
-                const ageBonus = getAgeGroupBonus(member.ageGroup);
-                const rankingScore = eloScore + ageBonus;
-                return (
-                  <li
-                    key={member.id}
-                    className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <span
-                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${index < 3
-                            ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
-                            : "bg-zinc-800 text-zinc-400"
+              {rankedMembers.map(
+                ({ member, eloScore, ageBonus, rankingScore, rank }) => {
+                  return (
+                    <li
+                      key={member.id}
+                      className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <span
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                            rank <= 3
+                              ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
+                              : "bg-zinc-800 text-zinc-400"
                           }`}
-                      >
-                        {index + 1}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[14.5px] font-bold text-zinc-100">
-                          {member.name}
+                        >
+                          {rank}
                         </span>
-                        {member.nickname !== member.name && (
-                          <span className="text-xs text-zinc-400">
-                            ({member.nickname})
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14.5px] font-bold text-zinc-100">
+                            {member.name}
                           </span>
-                        )}
-                        <GenderBadge
-                          gender={member.gender}
-                          grade={member.grade}
-                          ageGroup={member.ageGroup}
-                        />
+                          {member.nickname !== member.name && (
+                            <span className="text-xs text-zinc-400">
+                              ({member.nickname})
+                            </span>
+                          )}
+                          <GenderBadge
+                            gender={member.gender}
+                            grade={member.grade}
+                            ageGroup={member.ageGroup}
+                          />
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="text-right">
-                      <div className="text-sm font-bold text-[#5a9cf8]">
-                        {rankingScore.toLocaleString()}점
+                      <div className="text-right">
+                        <div className="text-sm font-bold text-[#5a9cf8]">
+                          {rankingScore.toLocaleString()}점
+                        </div>
+                        <div className="text-[11px] text-zinc-500">
+                          ELO {eloScore} + 가점 {ageBonus}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-zinc-500">
-                        ELO {eloScore} + 가점 {ageBonus}
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
+                    </li>
+                  );
+                }
+              )}
             </ul>
           </section>
         )}

@@ -42,6 +42,8 @@ export interface ConfirmedMatchHistoryEntry {
   matchId: string;
   matchSequence: number; // 세션 내 확정(CONFIRMED) 순번 (1, 2, 3...)
   playerIds: [number, number, number, number]; // 팀메이트·상대팀 구분 없이 함께 뛴 4인 ID
+  teamA?: [number, number]; // 파트너 중복 방지용 A팀 ID 쌍
+  teamB?: [number, number]; // 파트너 중복 방지용 B팀 ID 쌍
   confirmedAt: string;
   autoConfirmed?: boolean;
 }

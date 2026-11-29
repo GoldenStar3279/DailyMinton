@@ -211,12 +211,17 @@ export function hasAvoidConflict(
  *   - (하드 블록이 완화되거나 2단계/예약매칭 완화에서 하드 블록이 소프트 페널티로 격하될 때도 gap 기준 소프트 페널티 반영)
  */
 export interface CoPlayerEvaluationResult {
-  hardBlockCount: number; // 현재 동적 하드 블록 기준(gap <= hardBlockMaxGap)에 걸린 쌍 건수
-  softPenaltyScore: number; // 1단계/예약매칭 기본 소프트 페널티 (gap=3 -> 400, gap=4 -> 300, gap=5 -> 200 + 동적 완화 시 gap=1,2 소프트 점수)
-  downgradedSoftPenaltyScore: number; // 2단계 폴백 및 예약매칭 완화 단계용 소프트 페널티 (하드 블록을 소프트 페널티로 격하)
-  recentFiveOverlapCount: number; // 최근 5경기 내 이 4인 조합에서 겹친 총 동반 경기 수 (6번 운영진 보조 지표)
-  playerRecentOverlapMap: Record<number, number>; // 각 선수별 최근 5경기 내 현재 4인 중 누군가와 함께 뛴 횟수
+  hardBlockCount: number; // 현재 동적 하드 블록 기준(personalGap <= hardBlockMaxGap)에 걸린 쌍 건수
+  softPenaltyScore: number; // 최근 동반 소프트 페널티 + 세션 누적 동반 누진 페널티
+  downgradedSoftPenaltyScore: number; // 2단계 폴백 및 예약매칭 완화 단계용 소프트 페널티
+  recentFiveOverlapCount: number; // 선수별 개인 최근 5경기 기준 겹친 동반 쌍/회수 합계
+  playerRecentOverlapMap: Record<number, number>; // 각 선수가 본인의 최근 5경기 내 현재 4인 중 누군가와 함께 뛴 횟수
+  cumulativeMeetingsCount: number; // 오늘 세션 전체에서 이 4인 내 쌍들이 누적해서 만난 총 횟수 합계
   mostRecentPairGapSum: number; // 생소함 가중치 산출용
+}
+
+function getPairKey(idA: number, idB: number): string {
+  return idA < idB ? `${idA}-${idB}` : `${idB}-${idA}`;
 }
 
 export function evaluateCoPlayerHistory(
@@ -236,85 +241,130 @@ export function evaluateCoPlayerHistory(
       downgradedSoftPenaltyScore: 0,
       recentFiveOverlapCount: 0,
       playerRecentOverlapMap,
+      cumulativeMeetingsCount: 0,
       mostRecentPairGapSum: 0,
     };
   }
 
-  const totalConfirmed = matchHistory.length;
+  // 1) 선수 개인별 실제 참여 경기 인덱스 목록 추출 (코트 수와 무관하게 본인 직전 경기 기준으로 정확히 추적)
+  const playerGameIndices = new Map<number, number[]>();
+  matchHistory.forEach((entry, hIdx) => {
+    entry.playerIds.forEach((pid) => {
+      const list = playerGameIndices.get(pid);
+      if (list) {
+        list.push(hIdx);
+      } else {
+        playerGameIndices.set(pid, [hIdx]);
+      }
+    });
+  });
+
+  // 2) [신선도 핵심] 각 선수 본인의 최근 5경기 기준으로 현재 4인 내 다른 선수들과 몇 번 함께 뛰었는지 정확히 집계
+  const fourIdSet = new Set(fourPlayers.map((p) => p.id));
+  const overlappedHistoryIndices = new Set<number>();
+
+  for (const p of fourPlayers) {
+    const ownRecentFiveIndices = (playerGameIndices.get(p.id) || []).slice(-5);
+    let ownOverlapCount = 0;
+    for (const hIdx of ownRecentFiveIndices) {
+      const entry = matchHistory[hIdx];
+      const hasOtherFromFour = entry.playerIds.some(
+        (pid) => pid !== p.id && fourIdSet.has(pid)
+      );
+      if (hasOtherFromFour) {
+        ownOverlapCount++;
+        overlappedHistoryIndices.add(hIdx);
+      }
+    }
+    playerRecentOverlapMap[p.id] = ownOverlapCount;
+  }
+
+  const recentFiveOverlapCount = overlappedHistoryIndices.size;
+
   let hardBlockCount = 0;
   let softPenaltyScore = 0;
   let downgradedSoftPenaltyScore = 0;
+  let cumulativeMeetingsCount = 0;
   let mostRecentPairGapSum = 0;
 
-  // [명세 6번] 최근 5경기 내 이 조합과 몇 번 함께 뛰었는지 집계
-  const recentFiveHistory = matchHistory.slice(-5);
-  let recentFiveOverlapCount = 0;
-
-  for (const entry of recentFiveHistory) {
-    const matchedInEntry = fourPlayers.filter((p) =>
-      entry.playerIds.includes(p.id)
-    );
-    if (matchedInEntry.length >= 2) {
-      recentFiveOverlapCount++;
-      matchedInEntry.forEach((p) => {
-        playerRecentOverlapMap[p.id] =
-          (playerRecentOverlapMap[p.id] ?? 0) + 1;
-      });
-    }
-  }
-
-  // 4인 내 모든 2인 쌍(6쌍)에 대해 "가장 최근 만남(gap)" 단 하나만 기준으로 계산 (과거 만남 누적 가중 없음)
+  // 3) 4인 내 모든 2인 쌍(6쌍)에 대해 "개인 기준 최근 경과 경기(personalGap)" + "세션 누적 동반 횟수" 계산
   for (let a = 0; a < fourPlayers.length; a++) {
     for (let b = a + 1; b < fourPlayers.length; b++) {
       const idA = fourPlayers[a].id;
       const idB = fourPlayers[b].id;
+      const gamesA = playerGameIndices.get(idA) || [];
+      const gamesB = playerGameIndices.get(idB) || [];
 
-      for (let hIdx = matchHistory.length - 1; hIdx >= 0; hIdx--) {
+      let totalMeetings = 0;
+      let lastMeetIdx = -1;
+
+      for (let hIdx = 0; hIdx < matchHistory.length; hIdx++) {
         const entry = matchHistory[hIdx];
         if (
           entry.playerIds.includes(idA) &&
           entry.playerIds.includes(idB)
         ) {
-          const gap = totalConfirmed - hIdx; // 직전 1경기 = 1, 직전 2경기 = 2, 직전 3경기 = 3...
-          mostRecentPairGapSum += Math.max(0, 6 - Math.min(6, gap));
-
-          // 1) 동적 하드 블록 판별 (gap <= hardBlockMaxGap)
-          if (hardBlockMaxGap > 0 && gap <= hardBlockMaxGap) {
-            hardBlockCount++;
-          }
-
-          // 2) 확정 소프트 페널티 기준값: gap=3 -> 400점, gap=4 -> 300점, gap=5 -> 200점
-          let pairSoftPenalty = 0;
-          if (gap === 3) {
-            pairSoftPenalty = 400;
-          } else if (gap === 4) {
-            pairSoftPenalty = 300;
-          } else if (gap === 5) {
-            pairSoftPenalty = 200;
-          } else if (gap <= 2 && gap > hardBlockMaxGap) {
-            // 인원수 동적 완화로 인해 하드 블록이 1경기 또는 0경기로 축소된 경우, 해제된 gap=1,2에 소프트 페널티 적용
-            pairSoftPenalty = gap === 1 ? 500 : 450;
-          }
-
-          softPenaltyScore += pairSoftPenalty;
-
-          // 3) 2단계 폴백 및 예약매칭 조건 완화 시(하드 블록을 소프트 페널티로 격하했을 때) 점수
-          if (gap === 3) {
-            downgradedSoftPenaltyScore += 400;
-          } else if (gap === 4) {
-            downgradedSoftPenaltyScore += 300;
-          } else if (gap === 5) {
-            downgradedSoftPenaltyScore += 200;
-          } else if (gap === 2) {
-            downgradedSoftPenaltyScore += 450;
-          } else if (gap === 1) {
-            downgradedSoftPenaltyScore += 500;
-          }
-
-          // 가장 최근 만남만 반영하고 이전 만남은 누적하지 않음
-          break;
+          totalMeetings++;
+          lastMeetIdx = hIdx;
         }
       }
+
+      if (lastMeetIdx === -1) continue;
+
+      cumulativeMeetingsCount += totalMeetings;
+
+      // 본인들 기준 직전 경기 = 1, 2경기 전 = 2 ... (다른 코트 경기에 의해 희석되지 않음)
+      const posA = gamesA.lastIndexOf(lastMeetIdx);
+      const posB = gamesB.lastIndexOf(lastMeetIdx);
+      const gapA = posA !== -1 ? gamesA.length - posA : matchHistory.length - lastMeetIdx;
+      const gapB = posB !== -1 ? gamesB.length - posB : matchHistory.length - lastMeetIdx;
+      const personalGap = Math.min(gapA, gapB);
+
+      mostRecentPairGapSum += Math.max(0, 6 - Math.min(6, personalGap));
+
+      // (A) 동적 하드 블록 판별 (personalGap <= hardBlockMaxGap)
+      if (hardBlockMaxGap > 0 && personalGap <= hardBlockMaxGap) {
+        hardBlockCount++;
+      }
+
+      // (B) 개인 기준 최근 만남 페널티: gap=3 -> 400점, gap=4 -> 300점, gap=5 -> 200점
+      let recentPairPenalty = 0;
+      if (personalGap === 3) {
+        recentPairPenalty = 400;
+      } else if (personalGap === 4) {
+        recentPairPenalty = 300;
+      } else if (personalGap === 5) {
+        recentPairPenalty = 200;
+      } else if (personalGap <= 2 && personalGap > hardBlockMaxGap) {
+        recentPairPenalty = personalGap === 1 ? 500 : 450;
+      }
+
+      // (C) 세션 내 누적 동반 누진 벌점: 오늘 이미 여러 번 만난 쌍일수록 강하게 회피해 새 조합 유도
+      const cumulativePairPenalty =
+        totalMeetings === 1
+          ? 150
+          : totalMeetings === 2
+            ? 350
+            : 350 + (totalMeetings - 2) * 250;
+
+      softPenaltyScore += recentPairPenalty + cumulativePairPenalty;
+
+      // (D) 2단계 폴백 및 예약매칭 조건 완화용 소프트 페널티
+      let downgradedRecentPenalty = 0;
+      if (personalGap === 3) {
+        downgradedRecentPenalty = 400;
+      } else if (personalGap === 4) {
+        downgradedRecentPenalty = 300;
+      } else if (personalGap === 5) {
+        downgradedRecentPenalty = 200;
+      } else if (personalGap === 2) {
+        downgradedRecentPenalty = 450;
+      } else if (personalGap === 1) {
+        downgradedRecentPenalty = 500;
+      }
+
+      downgradedSoftPenaltyScore +=
+        downgradedRecentPenalty + cumulativePairPenalty;
     }
   }
 
@@ -324,17 +374,19 @@ export function evaluateCoPlayerHistory(
     downgradedSoftPenaltyScore,
     recentFiveOverlapCount,
     playerRecentOverlapMap,
+    cumulativeMeetingsCount,
     mostRecentPairGapSum,
   };
 }
 
 /**
- * 4명의 선수를 받아 A팀(최강 + 최약) vs B팀(중간1 + 중간2) 구도로 분할하여
- * 파트너 간 개인 실력 차이는 나더라도 A팀 vs B팀의 '팀 단위 평균 ELO 편차'가 최소가 되도록 배정합니다.
+ * 4명의 선수를 받아 희망 파트너를 우선 묶되,
+ * 직전/누적 같은 팀(파트너) 중복을 피하면서 A팀 vs B팀 평균 ELO 편차가 최소가 되도록 분할합니다.
  */
 export function splitFourIntoHighLowBalancedTeams(
   fourPlayers: SessionPlayer[],
-  preferencesMap?: Record<number, MemberPreferenceDto>
+  preferencesMap?: Record<number, MemberPreferenceDto>,
+  matchHistory: ConfirmedMatchHistoryEntry[] = []
 ): {
   teamA: [SessionPlayer, SessionPlayer];
   teamB: [SessionPlayer, SessionPlayer];
@@ -346,34 +398,37 @@ export function splitFourIntoHighLowBalancedTeams(
       ? getEffectiveMatchingElo(p)
       : Math.round(p.eloScore);
 
+  const allPairs: Array<
+    [[SessionPlayer, SessionPlayer], [SessionPlayer, SessionPlayer]]
+  > = [
+    [
+      [fourPlayers[0], fourPlayers[1]],
+      [fourPlayers[2], fourPlayers[3]],
+    ],
+    [
+      [fourPlayers[0], fourPlayers[2]],
+      [fourPlayers[1], fourPlayers[3]],
+    ],
+    [
+      [fourPlayers[0], fourPlayers[3]],
+      [fourPlayers[1], fourPlayers[2]],
+    ],
+  ];
+
+  // 혼복(남2+여2)인 경우 각 팀이 (남1+여1) 구성을 이루는 유효 분할만 필터링
+  const isMixedFour =
+    matchType === "MIXED_DOUBLE" && isBalancedGenderQuartet(fourPlayers);
+  const validSplits = isMixedFour
+    ? allPairs.filter(
+        ([tA, tB]) =>
+          tA[0].gender !== tA[1].gender && tB[0].gender !== tB[1].gender
+      )
+    : allPairs;
+  const candidateSplits = validSplits.length > 0 ? validSplits : allPairs;
+
   // 1) 희망 파트너가 4인 안에 존재하면 해당 파트너 쌍을 같은 팀으로 우선 묶음
   if (preferencesMap) {
-    const allPairs: Array<
-      [[SessionPlayer, SessionPlayer], [SessionPlayer, SessionPlayer]]
-    > = [
-      [
-        [fourPlayers[0], fourPlayers[1]],
-        [fourPlayers[2], fourPlayers[3]],
-      ],
-      [
-        [fourPlayers[0], fourPlayers[2]],
-        [fourPlayers[1], fourPlayers[3]],
-      ],
-      [
-        [fourPlayers[0], fourPlayers[3]],
-        [fourPlayers[1], fourPlayers[2]],
-      ],
-    ];
-
-    for (const [tA, tB] of allPairs) {
-      const isMixedFour =
-        matchType === "MIXED_DOUBLE" && isBalancedGenderQuartet(fourPlayers);
-      if (
-        isMixedFour &&
-        (tA[0].gender === tA[1].gender || tB[0].gender === tB[1].gender)
-      ) {
-        continue;
-      }
+    for (const [tA, tB] of candidateSplits) {
       if (
         isPreferredPartnerPair(tA[0], tA[1], preferencesMap, matchType) ||
         isPreferredPartnerPair(tB[0], tB[1], preferencesMap, matchType)
@@ -385,43 +440,60 @@ export function splitFourIntoHighLowBalancedTeams(
     }
   }
 
-  // 2) 4명을 실력(ELO) 내림차순 정렬: 1위(최강) >= 2위(중간1) >= 3위(중간2) >= 4위(최약)
-  const sorted = [...fourPlayers].sort((a, b) => scoreFn(b) - scoreFn(a));
+  // 2) 과거 파트너(같은 팀) 이력 카운트 맵 생성
+  const partnerCountMap = new Map<string, number>();
+  const lastPartnerRecencyMap = new Map<string, number>();
+  matchHistory.forEach((entry, hIdx) => {
+    const teamPairs: Array<[number, number]> = [];
+    if (entry.teamA && entry.teamB) {
+      teamPairs.push(entry.teamA, entry.teamB);
+    } else if (entry.playerIds.length === 4) {
+      teamPairs.push(
+        [entry.playerIds[0], entry.playerIds[1]],
+        [entry.playerIds[2], entry.playerIds[3]]
+      );
+    }
+    for (const [p1, p2] of teamPairs) {
+      const k = getPairKey(p1, p2);
+      partnerCountMap.set(k, (partnerCountMap.get(k) ?? 0) + 1);
+      lastPartnerRecencyMap.set(k, matchHistory.length - hIdx);
+    }
+  });
 
-  const highLowTeamA: [SessionPlayer, SessionPlayer] = [sorted[0], sorted[3]];
-  const highLowTeamB: [SessionPlayer, SessionPlayer] = [sorted[1], sorted[2]];
-  const highLowAvgA = Math.round(
-    (scoreFn(highLowTeamA[0]) + scoreFn(highLowTeamA[1])) / 2
-  );
-  const highLowAvgB = Math.round(
-    (scoreFn(highLowTeamB[0]) + scoreFn(highLowTeamB[1])) / 2
-  );
-  const highLowDiff = Math.abs(highLowAvgA - highLowAvgB);
+  // 3) [팀 평균 ELO 편차(teamDiff) + 동일 파트너 연속/누적 벌점]이 최소인 분할 선택
+  let bestSplit = candidateSplits[0];
+  let bestTeamDiff = 0;
+  let bestSplitCost = Number.POSITIVE_INFINITY;
 
-  const males = sorted.filter((p) => p.gender === "MALE");
-  const females = sorted.filter((p) => p.gender === "FEMALE");
+  for (const [tA, tB] of candidateSplits) {
+    const avgA = Math.round((scoreFn(tA[0]) + scoreFn(tA[1])) / 2);
+    const avgB = Math.round((scoreFn(tB[0]) + scoreFn(tB[1])) / 2);
+    const diff = Math.abs(avgA - avgB);
 
-  if (males.length === 2 && females.length === 2) {
-    // 혼복 [강한 남 + 약한 여] vs [약한 남 + 강한 여]와 비교해 팀 평균 편차가 더 작은 쪽 선택
-    const mixedTeamA: [SessionPlayer, SessionPlayer] = [males[0], females[1]];
-    const mixedTeamB: [SessionPlayer, SessionPlayer] = [males[1], females[0]];
-    const mixedAvgA = Math.round(
-      (scoreFn(mixedTeamA[0]) + scoreFn(mixedTeamA[1])) / 2
-    );
-    const mixedAvgB = Math.round(
-      (scoreFn(mixedTeamB[0]) + scoreFn(mixedTeamB[1])) / 2
-    );
-    const mixedDiff = Math.abs(mixedAvgA - mixedAvgB);
+    const kA = getPairKey(tA[0].id, tA[1].id);
+    const kB = getPairKey(tB[0].id, tB[1].id);
+    const repeatA = partnerCountMap.get(kA) ?? 0;
+    const repeatB = partnerCountMap.get(kB) ?? 0;
+    const recentA = lastPartnerRecencyMap.get(kA);
+    const recentB = lastPartnerRecencyMap.get(kB);
 
-    if (mixedDiff <= highLowDiff) {
-      return { teamA: mixedTeamA, teamB: mixedTeamB, teamDiff: mixedDiff };
+    const partnerRepeatPenalty =
+      (repeatA + repeatB) * 60 +
+      (recentA && recentA <= 3 ? 80 : 0) +
+      (recentB && recentB <= 3 ? 80 : 0);
+
+    const totalSplitCost = diff + partnerRepeatPenalty;
+    if (totalSplitCost < bestSplitCost) {
+      bestSplitCost = totalSplitCost;
+      bestSplit = [tA, tB];
+      bestTeamDiff = diff;
     }
   }
 
   return {
-    teamA: highLowTeamA,
-    teamB: highLowTeamB,
-    teamDiff: highLowDiff,
+    teamA: bestSplit[0],
+    teamB: bestSplit[1],
+    teamDiff: bestTeamDiff,
   };
 }
 
@@ -612,13 +684,13 @@ interface CandidateMatchItem {
   waitPriorityCost: number;
   partnerBonus: number;
   recentFiveOverlapCount: number;
+  cumulativeMeetingsCount: number;
   mostRecentPairGapSum: number;
 }
 
 /**
- * [명세 4번] 최저 비용 대비 상위 10% 이내에 속하는 근접 후보군 중에서
- * 최근 동반자 매트릭스상 더 생소한 조합일수록 선택 확률이 높아지는 가중 무작위 샘플링 수행 및
- * 90일 보존용 매칭 결정 로그(랜덤 시드, 상위 후보군 목록 및 비용값, 최종 선택 조합) 생성
+ * 최저 비용 대비 근접 상위 후보군(max(60점, |minCost|*25%), 최대 12개) 중에서
+ * 오늘 세션에서 아직 덜 만나본(더 생소한) 조합일수록 압도적으로 선택 확률이 높아지는 가중 무작위 샘플링 수행
  */
 function sampleTopTenPercentWithDecisionLog(
   sortedCandidates: CandidateMatchItem[],
@@ -631,21 +703,24 @@ function sampleTopTenPercentWithDecisionLog(
   decisionLog: MatchDecisionLogEntry;
 } {
   const minCost = sortedCandidates[0].cost;
-  // 최저 비용 대비 상위 10% 이내 근접 후보군 추출 (음수 비용일 때도 10% 폭 또는 최소 20점 범위 적용)
-  const toleranceBand = Math.max(20, Math.abs(minCost) * 0.1);
+  const toleranceBand = Math.max(60, Math.abs(minCost) * 0.25);
   const nearOptimalPool = sortedCandidates
     .filter((c) => c.cost <= minCost + toleranceBand)
-    .slice(0, 10);
+    .slice(0, 12);
 
-  // 최근 동반자 매트릭스상 더 생소한 조합일수록 가중치 상승
+  // 오늘 세션 누적 동반 횟수 및 개인 최근 5경기 동반 횟수가 적을수록 압도적 가중치 부여
   const rawWeights = nearOptimalPool.map((c) => {
     const noveltyWeight =
       1 /
-      (1 +
-        c.recentFiveOverlapCount * 2.5 +
-        c.mostRecentPairGapSum * 0.8 +
-        c.softCoPlayerPenalty / 200);
-    return Math.max(0.05, noveltyWeight);
+      Math.pow(
+        1 +
+          c.recentFiveOverlapCount * 3 +
+          c.cumulativeMeetingsCount * 2.5 +
+          c.mostRecentPairGapSum * 0.8 +
+          c.softCoPlayerPenalty / 150,
+        1.6
+      );
+    return Math.max(0.02, noveltyWeight);
   });
 
   const totalWeight = rawWeights.reduce((acc, w) => acc + w, 0);
@@ -831,7 +906,8 @@ function collectRankedMatchCandidates(
 
           const { teamA, teamB, teamDiff } = splitFourIntoHighLowBalancedTeams(
             group,
-            preferencesMap
+            preferencesMap,
+            matchHistory
           );
 
           const scoreFn = (p: SessionPlayer) =>
@@ -846,8 +922,8 @@ function collectRankedMatchCandidates(
             .sort((a, b) => a - b)
             .join(",");
 
-          // 대기 순번 1칸당 10점 환산
-          const waitPriorityCost = (i + j + k + l) * 10;
+          // 대기 순번 1칸당 25점 환산 (대기 오래 한 인원이 급수 편차에 밀려 소외되지 않도록 강화)
+          const waitPriorityCost = (i + j + k + l) * 25;
           const coPlayerEval = evaluateCoPlayerHistory(
             group,
             matchHistory,
@@ -912,6 +988,7 @@ function collectRankedMatchCandidates(
           partnerBonus,
           cost,
           recentFiveOverlapCount: q.coPlayerEval.recentFiveOverlapCount,
+          cumulativeMeetingsCount: q.coPlayerEval.cumulativeMeetingsCount,
           mostRecentPairGapSum: q.coPlayerEval.mostRecentPairGapSum,
         });
       }
@@ -956,6 +1033,7 @@ function collectRankedMatchCandidates(
       partnerBonus,
       cost,
       recentFiveOverlapCount: q.coPlayerEval.recentFiveOverlapCount,
+      cumulativeMeetingsCount: q.coPlayerEval.cumulativeMeetingsCount,
       mostRecentPairGapSum: q.coPlayerEval.mostRecentPairGapSum,
     });
   }
@@ -1203,7 +1281,8 @@ export function generateReservationMatchDraft(
   if (neededFromCourt <= 0) {
     const { teamA, teamB } = splitFourIntoHighLowBalancedTeams(
       fixedWaiting,
-      preferencesMap
+      preferencesMap,
+      matchHistory
     );
     return buildMatchGameFromTeams(
       teamA,
@@ -1268,7 +1347,8 @@ export function generateReservationMatchDraft(
 
     const { teamA, teamB, teamDiff } = splitFourIntoHighLowBalancedTeams(
       group,
-      preferencesMap
+      preferencesMap,
+      matchHistory
     );
 
     const scoreFn = (p: SessionPlayer) =>
@@ -1380,6 +1460,8 @@ export function generateReservationMatchDraft(
     isRelaxedReservation: boolean;
     stageDescription: string;
     cost: number;
+    recentFiveOverlapCount: number;
+    cumulativeMeetingsCount: number;
   }
 
   const computeReservationCost = (
@@ -1421,6 +1503,8 @@ export function generateReservationMatchDraft(
           isRelaxedReservation: false,
           stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · 허용폭 ${spreadStep}점 동급 밸런스)`,
           cost: computeReservationCost(r, false),
+          recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
+          cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
         });
       }
       break;
@@ -1444,6 +1528,8 @@ export function generateReservationMatchDraft(
             isRelaxedReservation: false,
             stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · 동반자 하드블록 완화)`,
             cost: computeReservationCost(r, true),
+            recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
+            cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
           });
         }
         break;
@@ -1467,6 +1553,8 @@ export function generateReservationMatchDraft(
       isRelaxedReservation: true,
       stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · A팀[최강+최약] vs B팀[중간+중간])`,
       cost: computeReservationCost(r, true) + typeFilterPenalty,
+      recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
+      cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
     });
   }
 
@@ -1495,10 +1583,34 @@ export function generateReservationMatchDraft(
     return null;
   }
 
-  const chosen =
-    stepIndex === 0
-      ? primaryPool[0]
-      : combinedCandidates[stepIndex % combinedCandidates.length];
+  let chosen = combinedCandidates[stepIndex % combinedCandidates.length];
+  if (stepIndex === 0 && primaryPool.length > 0) {
+    const minResCost = primaryPool[0].cost;
+    const resBand = Math.max(60, Math.abs(minResCost) * 0.25);
+    const nearResPool = primaryPool
+      .filter((c) => c.cost <= minResCost + resBand)
+      .slice(0, 8);
+    const resWeights = nearResPool.map((c) =>
+      Math.max(
+        0.02,
+        1 /
+          Math.pow(
+            1 + c.recentFiveOverlapCount * 3 + c.cumulativeMeetingsCount * 2.5,
+            1.6
+          )
+      )
+    );
+    const resTotal = resWeights.reduce((acc, w) => acc + w, 0);
+    let rTarget = Math.random() * resTotal;
+    chosen = nearResPool[0];
+    for (let idx = 0; idx < nearResPool.length; idx++) {
+      rTarget -= resWeights[idx];
+      if (rTarget <= 0) {
+        chosen = nearResPool[idx];
+        break;
+      }
+    }
+  }
 
   return buildMatchGameFromTeams(
     chosen.teamA,

@@ -6,6 +6,11 @@ import type {
   MemberRole,
 } from "@/types/home";
 
+/**
+ * ELO 최저 레이팅 점수 (900점 미만으로는 하락하지 않도록 보장)
+ */
+export const MIN_ELO_SCORE = 900;
+
 export const GRADE_BASE_ELO: Record<Grade, number> = {
   S: 1800,
   A: 1700,

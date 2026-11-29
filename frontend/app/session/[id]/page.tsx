@@ -17,6 +17,7 @@ import {
   GRADE_BASE_ELO,
   GRADE_SORT_ORDER,
   getAvatarGradientByGender,
+  MIN_ELO_SCORE,
 } from "@/data/membersData";
 import type {
   AgeGroup,
@@ -336,10 +337,12 @@ function SessionMatchContent() {
                 grade: m.grade,
                 ageGroup: m.ageGroup,
                 injuryLevel: m.injuryLevel ?? "NONE",
-                eloScore:
+                eloScore: Math.max(
+                  MIN_ELO_SCORE,
                   m.eloScore ??
-                  cachedEloMap[String(m.id)] ??
-                  GRADE_BASE_ELO[m.grade],
+                    cachedEloMap[String(m.id)] ??
+                    GRADE_BASE_ELO[m.grade]
+                ),
                 cockSubmitted: false,
                 cockQuantity: 0,
                 status: "ARRIVED",
@@ -1170,6 +1173,8 @@ function SessionMatchContent() {
               ? {
                 ...h,
                 playerIds,
+                teamA: match.teamA,
+                teamB: match.teamB,
                 confirmedAt: nowStr,
                 autoConfirmed: autoConfirmed || h.autoConfirmed,
               }
@@ -1182,6 +1187,8 @@ function SessionMatchContent() {
             matchId: match.id,
             matchSequence: prev.length + 1,
             playerIds,
+            teamA: match.teamA,
+            teamB: match.teamB,
             confirmedAt: nowStr,
             autoConfirmed,
           },
@@ -1860,7 +1867,7 @@ function SessionMatchContent() {
             return {
               ...p,
               status: "WAITING",
-              eloScore: Math.max(800, p.eloScore + eloDelta),
+              eloScore: Math.max(MIN_ELO_SCORE, p.eloScore + eloDelta),
               totalGameCount: p.totalGameCount + 1,
               consecutiveGameCount: p.consecutiveGameCount + 1,
               wins: won ? p.wins + 1 : p.wins,
@@ -2058,7 +2065,7 @@ function SessionMatchContent() {
       .filter((p) => !p.isGuest && typeof p.memberId === "number")
       .map((p) => ({
         memberId: p.memberId as number,
-        eloScore: Math.max(800, Math.round(p.eloScore)),
+        eloScore: Math.max(MIN_ELO_SCORE, Math.round(p.eloScore)),
       }));
 
     if (eloUpdates.length === 0) return;

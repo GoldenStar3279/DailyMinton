@@ -11,6 +11,7 @@ import { ProfileSection } from "@/components/features/home/ProfileSection";
 import {
   GRADE_BASE_ELO,
   getAvatarGradientByGender,
+  MIN_ELO_SCORE,
 } from "@/data/membersData";
 import type {
   AgeGroup,
@@ -96,7 +97,7 @@ export default function HomePage() {
             prev.map((m) => {
               const savedElo = eloMap[String(m.id)];
               return typeof savedElo === "number"
-                ? { ...m, eloScore: savedElo }
+                ? { ...m, eloScore: Math.max(MIN_ELO_SCORE, savedElo) }
                 : m;
             })
           );
@@ -165,10 +166,10 @@ export default function HomePage() {
           setMembers(
             data.map((m) => ({
               ...m,
-              eloScore:
-                eloMap[String(m.id)] ??
-                m.eloScore ??
-                GRADE_BASE_ELO[m.grade],
+              eloScore: Math.max(
+                MIN_ELO_SCORE,
+                eloMap[String(m.id)] ?? m.eloScore ?? GRADE_BASE_ELO[m.grade]
+              ),
             }))
           );
         }
@@ -790,8 +791,9 @@ export default function HomePage() {
 
             <ul className="space-y-2.5">
               {rankedMembers.map((member, index) => {
-                const eloScore = Math.round(
-                  member.eloScore ?? GRADE_BASE_ELO[member.grade]
+                const eloScore = Math.max(
+                  MIN_ELO_SCORE,
+                  Math.round(member.eloScore ?? GRADE_BASE_ELO[member.grade])
                 );
                 const rankingScore = eloScore + 200;
                 return (

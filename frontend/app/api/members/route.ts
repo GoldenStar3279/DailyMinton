@@ -2,6 +2,7 @@ import { connection, NextResponse } from "next/server";
 import {
   GRADE_BASE_ELO,
   getAvatarGradientByGender,
+  MIN_ELO_SCORE,
 } from "@/data/membersData";
 import { getDbPool } from "@/lib/db";
 import type {
@@ -85,7 +86,10 @@ export async function GET() {
           row.injury_level === "MILD" || row.injury_level === "SEVERE"
             ? row.injury_level
             : "NONE",
-        eloScore: Number(row.elo_score) || GRADE_BASE_ELO[row.grade],
+        eloScore: Math.max(
+          MIN_ELO_SCORE,
+          Number(row.elo_score) || GRADE_BASE_ELO[row.grade]
+        ),
         avatarGradient: getAvatarGradientByGender(row.gender, uiRole),
         avatarEmoji:
           uiRole === "LEADER" ? "🌸" : uiRole === "ADMIN" ? "🔥" : "🏸",
@@ -224,7 +228,10 @@ export async function PATCH(request: Request) {
           for (const u of validUpdates) {
             await client.query(
               "UPDATE members SET elo_score = $1, updated_at = now() WHERE id = $2;",
-              [Math.max(800, Math.round(Number(u.eloScore))), Number(u.memberId)]
+              [
+                Math.max(MIN_ELO_SCORE, Math.round(Number(u.eloScore))),
+                Number(u.memberId),
+              ]
             );
           }
           await client.query("COMMIT");
@@ -285,7 +292,7 @@ export async function PATCH(request: Request) {
       pushParam("injury_level", body.injuryLevel);
     }
     if (typeof body.eloScore === "number" && Number.isFinite(body.eloScore)) {
-      pushParam("elo_score", Math.max(800, Math.round(body.eloScore)));
+      pushParam("elo_score", Math.max(MIN_ELO_SCORE, Math.round(body.eloScore)));
     }
 
     values.push(memberId);

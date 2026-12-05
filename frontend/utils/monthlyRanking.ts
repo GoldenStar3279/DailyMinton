@@ -184,3 +184,19 @@ export function buildMonthlyRankingItemsAndSummary(params: {
     },
   };
 }
+
+/**
+ * 이름 또는 닉네임 기준으로 회원 검색어 일치 여부를 판별합니다.
+ */
+export function matchesMemberSearchKeyword(
+  name: string,
+  nickname: string | undefined,
+  rawKeyword: string
+): boolean {
+  const keyword = rawKeyword.trim().toLowerCase();
+  if (!keyword) return true;
+  return (
+    name.toLowerCase().includes(keyword) ||
+    Boolean(nickname && nickname.toLowerCase().includes(keyword))
+  );
+}

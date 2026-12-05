@@ -387,7 +387,7 @@ export function evaluateCoPlayerHistory(
 }
 
 /**
- * 4명의 선수를 받아 희망 파트너를 우선 묶되,
+ * 4명의 선수를 받아 희망 파트너를 최대한 같은 팀으로 묶되(실제 실현된 파트너 쌍 최대화),
  * 직전/누적 같은 팀(파트너) 중복을 피하면서 A팀 vs B팀 평균 ELO 편차가 최소가 되도록 분할합니다.
  */
 export function splitFourIntoHighLowBalancedTeams(
@@ -398,6 +398,7 @@ export function splitFourIntoHighLowBalancedTeams(
   teamA: [SessionPlayer, SessionPlayer];
   teamB: [SessionPlayer, SessionPlayer];
   teamDiff: number;
+  realizedPartnerPairs: number;
 } {
   const matchType = detectMatchType(fourPlayers);
   const scoreFn = (p: SessionPlayer) =>
@@ -433,21 +434,7 @@ export function splitFourIntoHighLowBalancedTeams(
     : allPairs;
   const candidateSplits = validSplits.length > 0 ? validSplits : allPairs;
 
-  // 1) 희망 파트너가 4인 안에 존재하면 해당 파트너 쌍을 같은 팀으로 우선 묶음
-  if (preferencesMap) {
-    for (const [tA, tB] of candidateSplits) {
-      if (
-        isPreferredPartnerPair(tA[0], tA[1], preferencesMap, matchType) ||
-        isPreferredPartnerPair(tB[0], tB[1], preferencesMap, matchType)
-      ) {
-        const avgA = Math.round((scoreFn(tA[0]) + scoreFn(tA[1])) / 2);
-        const avgB = Math.round((scoreFn(tB[0]) + scoreFn(tB[1])) / 2);
-        return { teamA: tA, teamB: tB, teamDiff: Math.abs(avgA - avgB) };
-      }
-    }
-  }
-
-  // 2) 과거 파트너(같은 팀) 이력 카운트 맵 생성
+  // 과거 파트너(같은 팀) 이력 카운트 맵 생성
   const partnerCountMap = new Map<string, number>();
   const lastPartnerRecencyMap = new Map<string, number>();
   matchHistory.forEach((entry, hIdx) => {
@@ -467,15 +454,25 @@ export function splitFourIntoHighLowBalancedTeams(
     }
   });
 
-  // 3) [팀 평균 ELO 편차(teamDiff) + 동일 파트너 연속/누적 벌점]이 최소인 분할 선택
+  // [실제 성사된 희망 파트너 쌍 수 최대화] + [팀 평균 ELO 편차(teamDiff) + 동일 파트너 연속/누적 벌점] 최소화
   let bestSplit = candidateSplits[0];
   let bestTeamDiff = 0;
+  let bestRealizedPartners = 0;
   let bestSplitCost = Number.POSITIVE_INFINITY;
 
   for (const [tA, tB] of candidateSplits) {
     const avgA = Math.round((scoreFn(tA[0]) + scoreFn(tA[1])) / 2);
     const avgB = Math.round((scoreFn(tB[0]) + scoreFn(tB[1])) / 2);
     const diff = Math.abs(avgA - avgB);
+
+    const realizedPartners = preferencesMap
+      ? (isPreferredPartnerPair(tA[0], tA[1], preferencesMap, matchType)
+          ? 1
+          : 0) +
+        (isPreferredPartnerPair(tB[0], tB[1], preferencesMap, matchType)
+          ? 1
+          : 0)
+      : 0;
 
     const kA = getPairKey(tA[0].id, tA[1].id);
     const kB = getPairKey(tB[0].id, tB[1].id);
@@ -489,11 +486,13 @@ export function splitFourIntoHighLowBalancedTeams(
       (recentA && recentA <= 3 ? 80 : 0) +
       (recentB && recentB <= 3 ? 80 : 0);
 
-    const totalSplitCost = diff + partnerRepeatPenalty;
+    const totalSplitCost =
+      -realizedPartners * 100000 + diff + partnerRepeatPenalty;
     if (totalSplitCost < bestSplitCost) {
       bestSplitCost = totalSplitCost;
       bestSplit = [tA, tB];
       bestTeamDiff = diff;
+      bestRealizedPartners = realizedPartners;
     }
   }
 
@@ -501,6 +500,7 @@ export function splitFourIntoHighLowBalancedTeams(
     teamA: bestSplit[0],
     teamB: bestSplit[1],
     teamDiff: bestTeamDiff,
+    realizedPartnerPairs: bestRealizedPartners,
   };
 }
 
@@ -719,7 +719,13 @@ function sampleTopTenPercentWithDecisionLog(
   decisionLog: MatchDecisionLogEntry;
 } {
   const minCost = sortedCandidates[0].cost;
-  const toleranceBand = Math.max(60, Math.abs(minCost) * 0.25);
+  // 희망 파트너 가점(-1,500점 등)으로 음수 비용이 발생하더라도 허용 오차 폭이 과도하게 팽창해
+  // ELO 팀 밸런스가 크게 무너진 후보까지 혼입되지 않도록 비파트너 순수 비용 기준으로 허용폭 산정
+  const basePositiveCost = Math.max(
+    0,
+    minCost - sortedCandidates[0].partnerBonus
+  );
+  const toleranceBand = Math.max(60, Math.min(160, basePositiveCost * 0.25));
   const nearOptimalPool = sortedCandidates
     .filter((c) => c.cost <= minCost + toleranceBand)
     .slice(0, 12);
@@ -816,57 +822,78 @@ function sortPlayersByWaitPriority(players: SessionPlayer[]): SessionPlayer[] {
 function selectGenderAwarePool(
   sortedByWait: SessionPlayer[],
   preferredType: MatchType | "ALL",
-  maxPoolSize: number
+  maxPoolSize: number,
+  preferencesMap?: Record<number, MemberPreferenceDto>
 ): SessionPlayer[] {
+  let basePool: SessionPlayer[];
   if (preferredType === "MEN_DOUBLE") {
     const males = sortedByWait.filter((p) => p.gender === "MALE");
-    return males.length >= 4
-      ? males.slice(0, maxPoolSize)
-      : sortedByWait.slice(0, maxPoolSize);
-  }
-  if (preferredType === "WOMEN_DOUBLE") {
+    basePool =
+      males.length >= 4
+        ? males.slice(0, maxPoolSize)
+        : sortedByWait.slice(0, maxPoolSize);
+  } else if (preferredType === "WOMEN_DOUBLE") {
     const females = sortedByWait.filter((p) => p.gender === "FEMALE");
-    return females.length >= 4
-      ? females.slice(0, maxPoolSize)
-      : sortedByWait.slice(0, maxPoolSize);
-  }
-  if (preferredType === "MIXED_DOUBLE") {
+    basePool =
+      females.length >= 4
+        ? females.slice(0, maxPoolSize)
+        : sortedByWait.slice(0, maxPoolSize);
+  } else if (preferredType === "MIXED_DOUBLE") {
     const males = sortedByWait.filter((p) => p.gender === "MALE");
     const females = sortedByWait.filter((p) => p.gender === "FEMALE");
     const half = Math.max(2, Math.floor(maxPoolSize / 2));
-    if (males.length >= 2 && females.length >= 2) {
-      return [...males.slice(0, half), ...females.slice(0, half)];
-    }
-    return sortedByWait.slice(0, maxPoolSize);
+    basePool =
+      males.length >= 2 && females.length >= 2
+        ? [...males.slice(0, half), ...females.slice(0, half)]
+        : sortedByWait.slice(0, maxPoolSize);
+  } else {
+    basePool = sortedByWait.slice(0, maxPoolSize);
   }
-  return sortedByWait.slice(0, maxPoolSize);
-}
 
-function countGroupPairs(
-  group: SessionPlayer[],
-  detectedType: MatchType,
-  preferencesMap?: Record<number, MemberPreferenceDto>
-): { avoidConflicts: number; partnerMatches: number } {
-  let avoidConflicts = 0;
-  let partnerMatches = 0;
-  for (let a = 0; a < group.length; a++) {
-    for (let b = a + 1; b < group.length; b++) {
-      if (hasAvoidConflict(group[a], group[b], preferencesMap)) {
-        avoidConflicts++;
+  // 대기 인원이 많아 상한(maxPoolSize)으로 잘렸더라도, 선순위 대기자(또는 게스트)와
+  // 희망 파트너로 연결된 대기 인원은 최대 4명까지 후보 풀에 함께 포함시켜 가중치 누락 방지
+  if (!preferencesMap || sortedByWait.length <= basePool.length) {
+    return basePool;
+  }
+
+  const baseIdSet = new Set(basePool.map((p) => p.id));
+  const extras: SessionPlayer[] = [];
+  const maxExtras = 4;
+
+  for (const candidate of sortedByWait) {
+    if (extras.length >= maxExtras) break;
+    if (baseIdSet.has(candidate.id)) continue;
+
+    const isLinkedToBase = basePool.some((bp) => {
+      if (hasAvoidConflict(bp, candidate, preferencesMap)) return false;
+      if (preferredType === "MEN_DOUBLE" || preferredType === "WOMEN_DOUBLE") {
+        const expectedGender =
+          preferredType === "MEN_DOUBLE" ? "MALE" : "FEMALE";
+        if (bp.gender !== expectedGender || candidate.gender !== expectedGender) {
+          return false;
+        }
+        return isPreferredPartnerPair(bp, candidate, preferencesMap, preferredType);
       }
-      if (
-        isPreferredPartnerPair(
-          group[a],
-          group[b],
-          preferencesMap,
-          detectedType
-        )
-      ) {
-        partnerMatches++;
+      if (preferredType === "MIXED_DOUBLE") {
+        if (bp.gender === candidate.gender) return false;
+        return isPreferredPartnerPair(bp, candidate, preferencesMap, "MIXED_DOUBLE");
       }
+      const matchType =
+        bp.gender === candidate.gender
+          ? bp.gender === "MALE"
+            ? "MEN_DOUBLE"
+            : "WOMEN_DOUBLE"
+          : "MIXED_DOUBLE";
+      return isPreferredPartnerPair(bp, candidate, preferencesMap, matchType);
+    });
+
+    if (isLinkedToBase) {
+      extras.push(candidate);
+      baseIdSet.add(candidate.id);
     }
   }
-  return { avoidConflicts, partnerMatches };
+
+  return extras.length > 0 ? [...basePool, ...extras] : basePool;
 }
 
 /**
@@ -906,7 +933,12 @@ function collectRankedMatchCandidates(
   );
 
   const sortedByWait = sortPlayersByWaitPriority(availablePlayers);
-  const pool = selectGenderAwarePool(sortedByWait, preferredType, 16);
+  const pool = selectGenderAwarePool(
+    sortedByWait,
+    preferredType,
+    16,
+    preferencesMap
+  );
 
   interface RawEvaluatedQuartet {
     teamA: [SessionPlayer, SessionPlayer];
@@ -935,22 +967,17 @@ function collectRankedMatchCandidates(
             (preferredType === "ALL" || detectedType === preferredType) &&
             isBalancedGender;
 
-          const { avoidConflicts, partnerMatches } = countGroupPairs(
-            group,
-            detectedType,
-            preferencesMap
-          );
-
           // 기피 인원이 포함된 조합은 1단계와 2단계 모두 대기현황에 절대 잡히지 않도록 하드 제외
-          if (avoidConflicts > 0) {
+          if (hasAnyAvoidInGroup(group, preferencesMap)) {
             continue;
           }
 
-          const { teamA, teamB, teamDiff } = splitFourIntoHighLowBalancedTeams(
-            group,
-            preferencesMap,
-            matchHistory
-          );
+          const { teamA, teamB, teamDiff, realizedPartnerPairs } =
+            splitFourIntoHighLowBalancedTeams(
+              group,
+              preferencesMap,
+              matchHistory
+            );
 
           const scoreFn = (p: SessionPlayer) =>
             detectedType === "MIXED_DOUBLE"
@@ -978,8 +1005,8 @@ function collectRankedMatchCandidates(
             groupSig,
             matchesTypeFilter,
             isBalancedGender,
-            avoidConflicts,
-            partnerMatches,
+            avoidConflicts: 0,
+            partnerMatches: realizedPartnerPairs,
             teamDiff,
             groupSpread,
             waitPriorityCost,
@@ -1385,7 +1412,12 @@ export function generateConditionalCourtMixPlan(
   };
 
   courtPlayers.forEach(pushPool);
-  const cappedWaiting = selectGenderAwarePool(sortedWaiting, preferredType, 14);
+  const cappedWaiting = selectGenderAwarePool(
+    sortedWaiting,
+    preferredType,
+    14,
+    preferencesMap
+  );
   cappedWaiting.forEach(pushPool);
 
   if (dedupPool.length < remainingSpots) {
@@ -1443,17 +1475,12 @@ export function generateConditionalCourtMixPlan(
       (preferredType === "ALL" || detectedType === preferredType) &&
       isBalancedGender;
 
-    const { partnerMatches } = countGroupPairs(
-      group,
-      detectedType,
-      preferencesMap
-    );
-
-    const { teamA, teamB, teamDiff } = splitFourIntoHighLowBalancedTeams(
-      group,
-      preferencesMap,
-      matchHistory
-    );
+    const { teamA, teamB, teamDiff, realizedPartnerPairs } =
+      splitFourIntoHighLowBalancedTeams(
+        group,
+        preferencesMap,
+        matchHistory
+      );
 
     const scoreFn = (p: SessionPlayer) =>
       detectedType === "MIXED_DOUBLE"
@@ -1514,7 +1541,7 @@ export function generateConditionalCourtMixPlan(
       courtCount,
       coPlayerEval,
       groupSpread,
-      partnerMatches,
+      partnerMatches: realizedPartnerPairs,
       waitPriorityCost,
       gameCountCost,
       courtRankCost,

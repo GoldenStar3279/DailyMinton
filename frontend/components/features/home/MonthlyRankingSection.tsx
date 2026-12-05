@@ -15,10 +15,13 @@ import {
   formatShortJoinedDate,
   getAdjacentMonthKey,
   getKstNowParts,
+  matchesMemberSearchKeyword,
 } from "@/utils/monthlyRanking";
 
 interface MonthlyRankingSectionProps {
   members: MemberDto[];
+  searchQuery?: string;
+  onResetSearch?: () => void;
 }
 
 function formatSignedDelta(delta: number): string {
@@ -29,6 +32,8 @@ function formatSignedDelta(delta: number): string {
 
 const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
   members,
+  searchQuery = "",
+  onResetSearch,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState<string>(
     () => getKstNowParts().monthKey
@@ -111,17 +116,29 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
     });
   }, [apiResponse, selectedMonth, members, isCurrentMonth]);
 
+  const trimmedSearch = searchQuery.trim();
+  const filteredItems = useMemo(() => {
+    if (!trimmedSearch) return items;
+    return items.filter((item) =>
+      matchesMemberSearchKeyword(item.name, item.nickname, trimmedSearch)
+    );
+  }, [items, trimmedSearch]);
+
   return (
     <section aria-labelledby="monthly-ranking-heading" className="space-y-4">
       {/* 상단 제목 + 월 선택 컨트롤 */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
+        <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2
               id="monthly-ranking-heading"
-              className="text-[18px] font-bold tracking-tight text-zinc-100"
+              className="text-[17px] font-bold tracking-tight text-zinc-100 sm:text-[18px]"
             >
-              월간 ELO 상승 랭킹 ({items.length}명)
+              월간 ELO 상승 랭킹 (
+              {trimmedSearch
+                ? `${filteredItems.length}/${items.length}명`
+                : `${items.length}명`}
+              )
             </h2>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
@@ -140,13 +157,13 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
         </div>
 
         {/* 월 네비게이션 */}
-        <div className="flex items-center gap-1.5 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto">
           <button
             type="button"
             disabled={!hasPrevMonthSnapshot}
             onClick={() => setSelectedMonth(prevMonth)}
             aria-label="이전 달 보기"
-            className="rounded-lg border border-zinc-700 bg-[#151821] px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-[#151821] px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
             ◀ 이전 달
           </button>
@@ -158,7 +175,7 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
             id="monthly-ranking-month-select"
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
-            className="rounded-lg border border-zinc-700 bg-[#151821] px-3 py-1.5 text-xs font-bold text-zinc-100 outline-none focus:border-[#5a9cf8]"
+            className="shrink-0 rounded-lg border border-zinc-700 bg-[#151821] px-3 py-1.5 text-xs font-bold text-zinc-100 outline-none focus:border-[#5a9cf8]"
           >
             {availableMonths.map((monthKey) => (
               <option key={monthKey} value={monthKey}>
@@ -172,7 +189,7 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
             disabled={!canGoNextMonth}
             onClick={() => setSelectedMonth(nextMonth)}
             aria-label="다음 달 보기"
-            className="rounded-lg border border-zinc-700 bg-[#151821] px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-[#151821] px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
             다음 달 ▶
           </button>
@@ -251,13 +268,31 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
         <div className="rounded-xl border border-zinc-800/70 bg-[#151821] py-10 text-center text-xs text-zinc-400">
           {formatKoreanMonth(selectedMonth)} 랭킹 데이터를 불러오는 중입니다...
         </div>
-      ) : items.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-500">
-          조회할 회원 데이터가 없습니다.
+      ) : filteredItems.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-zinc-800 px-4 py-10 text-center text-xs text-zinc-400">
+          {trimmedSearch ? (
+            <div className="space-y-2.5">
+              <p>
+                &ldquo;{trimmedSearch}&rdquo; 검색 결과와 일치하는 회원이
+                없습니다.
+              </p>
+              {onResetSearch && (
+                <button
+                  type="button"
+                  onClick={onResetSearch}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 hover:text-white"
+                >
+                  전체 월간 랭킹 보기
+                </button>
+              )}
+            </div>
+          ) : (
+            "조회할 회원 데이터가 없습니다."
+          )}
         </div>
       ) : (
         <ul className="space-y-2.5">
-          {items.map((item) => {
+          {filteredItems.map((item) => {
             const isPositive = item.eloDelta > 0;
             const isNegative = item.eloDelta < 0;
             const highlightTop = item.rank <= 3 && isPositive;
@@ -265,9 +300,9 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
             return (
               <li
                 key={item.memberId}
-                className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
+                className="flex items-center justify-between gap-2.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-3 py-2.5 sm:gap-3.5 sm:px-4 sm:py-3"
               >
-                <div className="flex min-w-0 items-center gap-3.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5">
                   <span
                     className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
                       highlightTop
@@ -278,8 +313,8 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
                     {item.rank}
                   </span>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="text-[14.5px] font-bold text-zinc-100">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+                    <span className="break-words text-sm font-bold text-zinc-100 sm:text-[14.5px]">
                       {item.name}
                     </span>
                     {item.nickname !== item.name && (
@@ -300,9 +335,9 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
                   </div>
                 </div>
 
-                <div className="shrink-0 text-right">
+                <div className="shrink-0 whitespace-nowrap text-right">
                   <div
-                    className={`text-sm font-extrabold ${
+                    className={`text-xs font-extrabold sm:text-sm ${
                       isPositive
                         ? "text-emerald-400"
                         : isNegative
@@ -312,7 +347,7 @@ const MonthlyRankingSectionComponent: React.FC<MonthlyRankingSectionProps> = ({
                   >
                     {formatSignedDelta(item.eloDelta)}
                   </div>
-                  <div className="text-[11px] text-zinc-500">
+                  <div className="text-[10.5px] text-zinc-500 sm:text-[11px]">
                     ELO {item.startElo.toLocaleString()} →{" "}
                     {item.endElo.toLocaleString()}
                   </div>

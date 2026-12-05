@@ -32,7 +32,10 @@ import {
   pruneCancelledParticipantsFromSnapshot,
   type PruneSessionParticipantsOptions,
 } from "@/utils/matchingEngine";
-import { getKstNowParts } from "@/utils/monthlyRanking";
+import {
+  getKstNowParts,
+  matchesMemberSearchKeyword,
+} from "@/utils/monthlyRanking";
 
 function syncHomeRosterToLocalSessionStorage(
   meetupId: number,
@@ -63,6 +66,8 @@ export default function HomePage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<MainTabType>("홈");
   const [rankingSubTab, setRankingSubTab] = useState<RankingSubTab>("OVERALL");
+  const [rankingSearchInput, setRankingSearchInput] = useState("");
+  const [appliedRankingSearch, setAppliedRankingSearch] = useState("");
   const [isAdmin, setIsAdmin] = useState(true);
   const [meetups, setMeetups] = useState<MeetupScheduleDto[]>(() => {
     if (typeof window !== "undefined") {
@@ -801,6 +806,34 @@ export default function HomePage() {
     return withRank;
   }, [members]);
 
+  const filteredRankedMembers = useMemo(() => {
+    const trimmed = appliedRankingSearch.trim();
+    if (!trimmed) return rankedMembers;
+    return rankedMembers.filter(({ member }) =>
+      matchesMemberSearchKeyword(member.name, member.nickname, trimmed)
+    );
+  }, [rankedMembers, appliedRankingSearch]);
+
+  const handleRankingSearchSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      setAppliedRankingSearch(rankingSearchInput.trim());
+    },
+    [rankingSearchInput]
+  );
+
+  const handleRankingSearchInputChange = useCallback((value: string) => {
+    setRankingSearchInput(value);
+    if (!value.trim()) {
+      setAppliedRankingSearch("");
+    }
+  }, []);
+
+  const handleClearRankingSearch = useCallback(() => {
+    setRankingSearchInput("");
+    setAppliedRankingSearch("");
+  }, []);
+
   const visibleTabs = useMemo<MainTabType[]>(
     () =>
       isAdmin
@@ -829,7 +862,7 @@ export default function HomePage() {
     <div className="min-h-screen bg-[#0d0f14] text-zinc-100">
       {/* 상단 탭 바 (모바일 375px에서는 2줄로 깔끔하게 분리, PC에서는 1줄 정렬) */}
       <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#0d0f14]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[960px] flex-col-reverse gap-1 px-3 pt-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2 sm:px-6 sm:pt-0">
+        <div className="mx-auto flex max-w-[960px] flex-col-reverse gap-1 px-3 pt-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2 sm:px-6 sm:pt-0 xl:max-w-[1120px] 2xl:max-w-[1280px]">
           <nav aria-label="모임 메뉴" className="w-full sm:w-auto">
             <ul className="flex items-center justify-between gap-2 sm:justify-start sm:gap-8">
               {visibleTabs.map((tab) => {
@@ -885,7 +918,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-[960px] px-4 pt-7 pb-20 sm:px-6">
+      <main className="mx-auto max-w-[960px] px-4 pt-7 pb-20 sm:px-6 xl:max-w-[1120px] 2xl:max-w-[1280px]">
         <h1 className="sr-only">데일리민턴</h1>
 
         {activeTab === "홈" && (
@@ -916,104 +949,200 @@ export default function HomePage() {
         )}
 
         {activeTab === "랭킹" && (
-          /* 랭킹 탭 화면 (전체 누적 랭킹 vs 월간 ELO 상승 랭킹) */
+          /* 랭킹 탭 화면 (전체 누적 랭킹 vs 월간 ELO 상승 랭킹 + 공용 회원 검색) */
           <div className="space-y-5">
-            <div
-              role="group"
-              aria-label="랭킹 보기 방식"
-              className="inline-flex rounded-xl border border-zinc-800 bg-[#151821] p-1"
-            >
-              <button
-                type="button"
-                aria-pressed={rankingSubTab === "OVERALL"}
-                onClick={() => setRankingSubTab("OVERALL")}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition sm:text-sm ${
-                  rankingSubTab === "OVERALL"
-                    ? "bg-[#5a9cf8] text-white shadow-sm"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div
+                role="group"
+                aria-label="랭킹 보기 방식"
+                className="grid w-full grid-cols-2 rounded-xl border border-zinc-800 bg-[#151821] p-1 sm:inline-flex sm:w-auto"
               >
-                🏆 전체 랭킹 (누적)
-              </button>
-              <button
-                type="button"
-                aria-pressed={rankingSubTab === "MONTHLY"}
-                onClick={() => setRankingSubTab("MONTHLY")}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition sm:text-sm ${
-                  rankingSubTab === "MONTHLY"
-                    ? "bg-[#5a9cf8] text-white shadow-sm"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                📈 월간 상승 랭킹
-              </button>
+                <button
+                  type="button"
+                  aria-pressed={rankingSubTab === "OVERALL"}
+                  onClick={() => setRankingSubTab("OVERALL")}
+                  className={`whitespace-nowrap rounded-lg px-2.5 py-2 text-center text-xs font-bold transition sm:px-3.5 sm:py-1.5 sm:text-sm ${
+                    rankingSubTab === "OVERALL"
+                      ? "bg-[#5a9cf8] text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  🏆 전체 랭킹 (누적)
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={rankingSubTab === "MONTHLY"}
+                  onClick={() => setRankingSubTab("MONTHLY")}
+                  className={`whitespace-nowrap rounded-lg px-2.5 py-2 text-center text-xs font-bold transition sm:px-3.5 sm:py-1.5 sm:text-sm ${
+                    rankingSubTab === "MONTHLY"
+                      ? "bg-[#5a9cf8] text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  📈 월간 상승 랭킹
+                </button>
+              </div>
+
+              <search className="w-full lg:w-auto lg:min-w-[360px] xl:min-w-[400px]">
+                <form
+                  onSubmit={handleRankingSearchSubmit}
+                  className="flex w-full items-stretch gap-2"
+                >
+                  <div className="relative min-w-0 flex-1">
+                    <label
+                      htmlFor="ranking-member-search-input"
+                      className="sr-only"
+                    >
+                      랭킹 회원 검색
+                    </label>
+                    <input
+                      id="ranking-member-search-input"
+                      type="search"
+                      value={rankingSearchInput}
+                      onChange={(e) =>
+                        handleRankingSearchInputChange(e.target.value)
+                      }
+                      placeholder="회원 이름 또는 닉네임 검색..."
+                      className="w-full rounded-xl border border-zinc-800 bg-[#151821] py-2 pr-8 pl-3.5 text-base text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-[#5a9cf8] sm:text-xs"
+                    />
+                    {rankingSearchInput && (
+                      <button
+                        type="button"
+                        onClick={handleClearRankingSearch}
+                        aria-label="검색어 지우기"
+                        className="absolute top-1/2 right-2.5 -translate-y-1/2 text-xs text-zinc-400 hover:text-zinc-200"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="submit"
+                    className="inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-[#5a9cf8] px-3.5 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-[#488be8] sm:px-4 sm:text-sm"
+                  >
+                    🔍 회원 검색
+                  </button>
+                </form>
+              </search>
             </div>
+
+            {appliedRankingSearch.trim() && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#5a9cf8]/35 bg-[#5a9cf8]/10 px-3.5 py-2 text-xs">
+                <span className="min-w-0 break-words text-zinc-200">
+                  <strong className="text-[#7db4ff]">
+                    &ldquo;{appliedRankingSearch.trim()}&rdquo;
+                  </strong>{" "}
+                  회원 검색 결과 조회 중 (
+                  {rankingSubTab === "OVERALL"
+                    ? `전체 누적 랭킹 ${filteredRankedMembers.length}명`
+                    : "월간 상승 랭킹"}
+                  )
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearRankingSearch}
+                  className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-semibold text-zinc-200 transition hover:border-zinc-500 hover:text-white"
+                >
+                  전체 랭킹 보기
+                </button>
+              </div>
+            )}
 
             {rankingSubTab === "OVERALL" ? (
               <section aria-labelledby="ranking-heading">
-                <div className="mb-4 flex items-center justify-between">
+                <div className="mb-4 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
                   <h2
                     id="ranking-heading"
-                    className="text-[18px] font-bold tracking-tight text-zinc-100"
+                    className="text-[17px] font-bold tracking-tight text-zinc-100 sm:text-[18px]"
                   >
-                    전체 회원 랭킹 ({rankedMembers.length}명)
+                    전체 회원 랭킹 (
+                    {appliedRankingSearch.trim()
+                      ? `${filteredRankedMembers.length}/${rankedMembers.length}명`
+                      : `${rankedMembers.length}명`}
+                    )
                   </h2>
                   <span className="text-xs text-zinc-400">
                     기준: 순수 ELO 경기력 점수 + 연령대 가점
                   </span>
                 </div>
 
-                <ul className="space-y-2.5">
-                  {rankedMembers.map(
-                    ({ member, eloScore, ageBonus, rankingScore, rank }) => {
-                      return (
-                        <li
-                          key={member.id}
-                          className="flex items-center justify-between gap-3.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-4 py-3"
+                {filteredRankedMembers.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-zinc-800 px-4 py-10 text-center text-xs text-zinc-400">
+                    {appliedRankingSearch.trim() ? (
+                      <div className="space-y-2.5">
+                        <p>
+                          &ldquo;{appliedRankingSearch.trim()}&rdquo; 검색
+                          결과와 일치하는 회원이 없습니다.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleClearRankingSearch}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-zinc-500 hover:text-white"
                         >
-                          <div className="flex items-center gap-3.5">
-                            <span
-                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                                rank <= 3
-                                  ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
-                                  : "bg-zinc-800 text-zinc-400"
-                              }`}
-                            >
-                              {rank}
-                            </span>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-[14.5px] font-bold text-zinc-100">
-                                {member.name}
+                          전체 랭킹 보기
+                        </button>
+                      </div>
+                    ) : (
+                      "조회할 회원 데이터가 없습니다."
+                    )}
+                  </div>
+                ) : (
+                  <ul className="space-y-2.5">
+                    {filteredRankedMembers.map(
+                      ({ member, eloScore, ageBonus, rankingScore, rank }) => {
+                        return (
+                          <li
+                            key={member.id}
+                            className="flex items-center justify-between gap-2.5 rounded-xl border border-zinc-800/70 bg-[#151821] px-3 py-2.5 sm:gap-3.5 sm:px-4 sm:py-3"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5">
+                              <span
+                                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                  rank <= 3
+                                    ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
+                                    : "bg-zinc-800 text-zinc-400"
+                                }`}
+                              >
+                                {rank}
                               </span>
-                              {member.nickname !== member.name && (
-                                <span className="text-xs text-zinc-400">
-                                  ({member.nickname})
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+                                <span className="break-words text-sm font-bold text-zinc-100 sm:text-[14.5px]">
+                                  {member.name}
                                 </span>
-                              )}
-                              <GenderBadge
-                                gender={member.gender}
-                                grade={member.grade}
-                                ageGroup={member.ageGroup}
-                              />
+                                {member.nickname !== member.name && (
+                                  <span className="text-xs text-zinc-400">
+                                    ({member.nickname})
+                                  </span>
+                                )}
+                                <GenderBadge
+                                  gender={member.gender}
+                                  grade={member.grade}
+                                  ageGroup={member.ageGroup}
+                                />
+                              </div>
                             </div>
-                          </div>
 
-                          <div className="text-right">
-                            <div className="text-sm font-bold text-[#5a9cf8]">
-                              {rankingScore.toLocaleString()}점
+                            <div className="shrink-0 whitespace-nowrap text-right">
+                              <div className="text-xs font-bold text-[#5a9cf8] sm:text-sm">
+                                {rankingScore.toLocaleString()}점
+                              </div>
+                              <div className="text-[10.5px] text-zinc-500 sm:text-[11px]">
+                                ELO {eloScore} + 가점 {ageBonus}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-zinc-500">
-                              ELO {eloScore} + 가점 {ageBonus}
-                            </div>
-                          </div>
-                        </li>
-                      );
-                    }
-                  )}
-                </ul>
+                          </li>
+                        );
+                      }
+                    )}
+                  </ul>
+                )}
               </section>
             ) : (
-              <MonthlyRankingSection members={members} />
+              <MonthlyRankingSection
+                members={members}
+                searchQuery={appliedRankingSearch}
+                onResetSearch={handleClearRankingSearch}
+              />
             )}
           </div>
         )}

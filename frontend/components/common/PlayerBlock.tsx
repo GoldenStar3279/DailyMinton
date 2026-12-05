@@ -7,6 +7,8 @@ interface PlayerBlockProps {
   player: SessionPlayer;
   compact?: boolean;
   selected?: boolean;
+  selectionTeam?: "A" | "B";
+  selectionSlotLabel?: string;
   onClick?: () => void;
   actions?: React.ReactNode;
 }
@@ -15,29 +17,36 @@ interface PlayerBlockProps {
  * 성별 구분 반투명 파스텔 형광펜 스타일 공통 선수 블록 컴포넌트
  * - 남성: 연한 스카이블루/민트 형광펜 톤
  * - 여성: 연한 핑크/로즈 형광펜 톤
+ * - 수동매칭 선택 시 A팀(에메랄드) / B팀(바이올렛)으로 명확히 구분
  */
 const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
   player,
   compact = false,
   selected = false,
+  selectionTeam,
+  selectionSlotLabel,
   onClick,
   actions,
 }) => {
   const isFemale = player.gender === "FEMALE";
   const isConsecutiveWarning = player.consecutiveGameCount >= 2;
 
+  const selectionStyle = selected
+    ? selectionTeam === "A"
+      ? "border-emerald-400 bg-emerald-500/20 ring-2 ring-emerald-400/55 hover:border-emerald-300"
+      : selectionTeam === "B"
+        ? "border-violet-400 bg-violet-500/20 ring-2 ring-violet-400/55 hover:border-violet-300"
+        : "border-amber-400 bg-amber-400/20 ring-2 ring-amber-400/50"
+    : isFemale
+      ? "border-pink-400/35 bg-pink-500/15 hover:border-pink-400/60 hover:bg-pink-500/20"
+      : "border-sky-400/35 bg-sky-500/15 hover:border-sky-400/60 hover:bg-sky-500/20";
+
   return (
     <div
       onClick={onClick}
       className={`group relative flex flex-wrap items-center justify-between gap-2 rounded-xl border transition sm:flex-nowrap sm:gap-2.5 ${
         compact ? "px-3 py-2" : "px-3 py-2.5 sm:px-3.5 sm:py-3"
-      } ${onClick ? "cursor-pointer" : ""} ${
-        selected
-          ? "border-amber-400 bg-amber-400/20 ring-2 ring-amber-400/50"
-          : isFemale
-            ? "border-pink-400/35 bg-pink-500/15 hover:border-pink-400/60 hover:bg-pink-500/20"
-            : "border-sky-400/35 bg-sky-500/15 hover:border-sky-400/60 hover:bg-sky-500/20"
-      }`}
+      } ${onClick ? "cursor-pointer" : ""} ${selectionStyle}`}
     >
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
@@ -47,6 +56,16 @@ const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
               isFemale ? "bg-pink-400" : "bg-sky-400"
             }`}
           />
+
+          {selected && selectionTeam && (
+            <span
+              className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-extrabold tracking-tight text-zinc-950 shadow-sm ${
+                selectionTeam === "A" ? "bg-emerald-400" : "bg-violet-400"
+              }`}
+            >
+              {selectionSlotLabel || (selectionTeam === "A" ? "A팀" : "B팀")}
+            </span>
+          )}
 
           <span
             className={`truncate font-bold text-white ${

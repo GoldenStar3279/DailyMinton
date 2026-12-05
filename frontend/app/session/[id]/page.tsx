@@ -193,6 +193,34 @@ function normalizeNumberAssignmentRecord(
   return result;
 }
 
+type ManualMatchSlots = [
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+];
+
+const EMPTY_MANUAL_SLOTS: ManualMatchSlots = [null, null, null, null];
+
+function normalizeManualSlots(raw?: number[] | null): ManualMatchSlots {
+  if (!Array.isArray(raw)) return [null, null, null, null];
+  const seen = new Set<number>();
+  const slots: ManualMatchSlots = [null, null, null, null];
+  raw.slice(0, 4).forEach((val, idx) => {
+    const num = Number(val);
+    if (Number.isInteger(num) && num > 0 && !seen.has(num)) {
+      slots[idx] = num;
+      seen.add(num);
+    }
+  });
+  return slots;
+}
+
+function serializeManualSlots(slots: ManualMatchSlots): number[] {
+  if (slots.every((id) => id === null)) return [];
+  return slots.map((id) => (id && id > 0 ? id : 0));
+}
+
 function normalizeSessionPlayers(players: SessionPlayer[]): SessionPlayer[] {
   return players.map((p, idx) => {
     const normalizedStatus: ParticipantStatus =
@@ -752,8 +780,14 @@ function SessionMatchContent() {
   const [playerSort, setPlayerSort] = useState<PlayerSortOption>("WAIT_ORDER");
   const [queueFilter, setQueueFilter] = useState<MatchQueueFilter>("ALL");
 
-  // 수동 매칭용 선택된 선수 ID (최대 4명)
-  const [manualSelectedIds, setManualSelectedIds] = useState<number[]>([]);
+  // 수동 매칭용 고정 슬롯 [A1, A2, B1, B2] 및 지정 타겟 빈 슬롯
+  const [manualSelectedSlots, setManualSelectedSlots] =
+    useState<ManualMatchSlots>(EMPTY_MANUAL_SLOTS);
+  const [targetManualSlot, setTargetManualSlot] = useState<number | null>(null);
+  const manualSelectedIds = useMemo(
+    () => serializeManualSlots(manualSelectedSlots),
+    [manualSelectedSlots]
+  );
 
   // 멤버 바꾸기 모달 상태
   const [swapTarget, setSwapTarget] = useState<{
@@ -910,9 +944,8 @@ function SessionMatchContent() {
         snap.hardBlockThresholds ?? DEFAULT_HARD_BLOCK_THRESHOLDS;
       const nextQueueFilter = snap.queueFilter ?? "ALL";
       const nextPlayerSort = snap.playerSort ?? "WAIT_ORDER";
-      const nextManualIds = Array.isArray(snap.manualSelectedIds)
-        ? snap.manualSelectedIds
-        : [];
+      const nextManualSlots = normalizeManualSlots(snap.manualSelectedIds);
+      const nextManualIds = serializeManualSlots(nextManualSlots);
       const nextLogs = mergeLogs(snap.decisionLogs ?? [], cachedLogs);
 
       setPlayers(repaired.players);
@@ -927,7 +960,8 @@ function SessionMatchContent() {
       setHardBlockThresholds(nextThresholds);
       setQueueFilter(nextQueueFilter);
       setPlayerSort(nextPlayerSort);
-      setManualSelectedIds(nextManualIds);
+      setManualSelectedSlots(nextManualSlots);
+      setTargetManualSlot(null);
       setDecisionLogs(nextLogs);
       if (snap.meetupSnapshot) {
         setRestoredMeetupSnapshot(snap.meetupSnapshot);
@@ -1584,6 +1618,107 @@ function SessionMatchContent() {
     [players, reservedPlayerIds]
   );
 
+  // 수동매칭 슬롯 유효성 검증 및 A팀/B팀 실시간 프리뷰 계산
+  const availableWaitingIdSet = useMemo(() => {
+    const set = new Set<number>();
+    players.forEach((p) => {
+      if (p.status === "WAITING" && !reservedPlayerIds.has(p.id)) {
+        set.add(p.id);
+      }
+    });
+    return set;
+  }, [players, reservedPlayerIds]);
+
+  const resolvedManualSlots = useMemo<ManualMatchSlots>(() => {
+    const next: ManualMatchSlots = [null, null, null, null];
+    const seen = new Set<number>();
+    manualSelectedSlots.forEach((id, idx) => {
+      if (
+        typeof id === "number" &&
+        id > 0 &&
+        availableWaitingIdSet.has(id) &&
+        !seen.has(id)
+      ) {
+        next[idx] = id;
+        seen.add(id);
+      }
+    });
+    return next;
+  }, [manualSelectedSlots, availableWaitingIdSet]);
+
+  const manualSelectedCount = useMemo(
+    () => resolvedManualSlots.filter((id) => id !== null).length,
+    [resolvedManualSlots]
+  );
+
+  const nextAutoSlotIndex = useMemo(() => {
+    if (
+      targetManualSlot !== null &&
+      targetManualSlot >= 0 &&
+      targetManualSlot < 4 &&
+      resolvedManualSlots[targetManualSlot] === null
+    ) {
+      return targetManualSlot;
+    }
+    return resolvedManualSlots.findIndex((id) => id === null);
+  }, [targetManualSlot, resolvedManualSlots]);
+
+  const manualSlotPreview = useMemo(() => {
+    const slotPlayers = resolvedManualSlots.map((id) =>
+      id !== null ? (playerMap.get(id) ?? null) : null
+    ) as [
+      SessionPlayer | null,
+      SessionPlayer | null,
+      SessionPlayer | null,
+      SessionPlayer | null,
+    ];
+    const teamAPlayers = [slotPlayers[0], slotPlayers[1]].filter(
+      (p): p is SessionPlayer => p !== null
+    );
+    const teamBPlayers = [slotPlayers[2], slotPlayers[3]].filter(
+      (p): p is SessionPlayer => p !== null
+    );
+    const allSelected = [...teamAPlayers, ...teamBPlayers];
+    const matchType =
+      allSelected.length === 4 ? detectMatchType(allSelected) : null;
+    const isMixed = matchType === "MIXED_DOUBLE";
+    const scoreFn = (p: SessionPlayer) =>
+      isMixed ? getEffectiveMatchingElo(p) : Math.round(p.eloScore);
+    const teamAAvg =
+      teamAPlayers.length > 0
+        ? Math.round(
+            teamAPlayers.reduce((sum, p) => sum + scoreFn(p), 0) /
+              teamAPlayers.length
+          )
+        : null;
+    const teamBAvg =
+      teamBPlayers.length > 0
+        ? Math.round(
+            teamBPlayers.reduce((sum, p) => sum + scoreFn(p), 0) /
+              teamBPlayers.length
+          )
+        : null;
+    const eloDiff =
+      teamAAvg !== null && teamBAvg !== null
+        ? Math.abs(teamAAvg - teamBAvg)
+        : null;
+    const hasAvoidConflict =
+      allSelected.length >= 2 &&
+      hasAnyAvoidInGroup(allSelected, preferencesMap);
+
+    return {
+      slotPlayers,
+      teamAPlayers,
+      teamBPlayers,
+      matchType,
+      isMixed,
+      teamAAvg,
+      teamBAvg,
+      eloDiff,
+      hasAvoidConflict,
+    };
+  }, [resolvedManualSlots, playerMap, preferencesMap]);
+
   // 어느 패널에도 속하지 못한 고아 상태(IN_GAME인데 코트 없음 / 레거시 RESERVED) 감지
   const orphanedStatusPlayers = useMemo(
     () =>
@@ -1844,7 +1979,9 @@ function SessionMatchContent() {
         return;
       }
 
-      setManualSelectedIds((prev) => prev.filter((id) => id !== playerId));
+      setManualSelectedSlots((prev) =>
+        prev.map((id) => (id === playerId ? null : id)) as ManualMatchSlots
+      );
       setPlayers((prev) =>
         prev.map((p) =>
           p.id === playerId
@@ -1900,7 +2037,9 @@ function SessionMatchContent() {
         minute: "2-digit",
       });
 
-      setManualSelectedIds((prev) => prev.filter((id) => id !== playerId));
+      setManualSelectedSlots((prev) =>
+        prev.map((id) => (id === playerId ? null : id)) as ManualMatchSlots
+      );
       setPlayers((prev) =>
         prev.map((p) => {
           if (p.id !== playerId) return p;
@@ -2249,20 +2388,59 @@ function SessionMatchContent() {
     ]
   );
 
-  const handleToggleManualSelect = useCallback((playerId: number) => {
-    setManualSelectedIds((prev) => {
-      if (prev.includes(playerId)) {
-        return prev.filter((id) => id !== playerId);
+  const handleToggleManualSelect = useCallback(
+    (playerId: number) => {
+      const existingIdx = resolvedManualSlots.indexOf(playerId);
+      if (existingIdx !== -1) {
+        const nextSlots = [...resolvedManualSlots] as ManualMatchSlots;
+        nextSlots[existingIdx] = null;
+        setManualSelectedSlots(nextSlots);
+        setTargetManualSlot(existingIdx);
+        return;
       }
-      if (prev.length >= 4) return prev;
-      return [...prev, playerId];
+
+      if (nextAutoSlotIndex === -1) return;
+      const nextSlots = [...resolvedManualSlots] as ManualMatchSlots;
+      nextSlots[nextAutoSlotIndex] = playerId;
+      setManualSelectedSlots(nextSlots);
+      setTargetManualSlot(null);
+    },
+    [resolvedManualSlots, nextAutoSlotIndex]
+  );
+
+  const handleRemoveManualSlot = useCallback(
+    (slotIdx: number) => {
+      if (slotIdx < 0 || slotIdx > 3) return;
+      const nextSlots = [...resolvedManualSlots] as ManualMatchSlots;
+      nextSlots[slotIdx] = null;
+      setManualSelectedSlots(nextSlots);
+      setTargetManualSlot(slotIdx);
+    },
+    [resolvedManualSlots]
+  );
+
+  const handleSwapManualTeams = useCallback(() => {
+    setManualSelectedSlots([
+      resolvedManualSlots[2],
+      resolvedManualSlots[3],
+      resolvedManualSlots[0],
+      resolvedManualSlots[1],
+    ]);
+    setTargetManualSlot((prev) => {
+      if (prev === null) return null;
+      return prev < 2 ? prev + 2 : prev - 2;
     });
+  }, [resolvedManualSlots]);
+
+  const handleClearManualSlots = useCallback(() => {
+    setManualSelectedSlots(EMPTY_MANUAL_SLOTS);
+    setTargetManualSlot(null);
   }, []);
 
   const handleCreateManualMatch = useCallback(() => {
-    if (manualSelectedIds.length !== 4) return;
-    const selectedPlayers = manualSelectedIds
-      .map((id) => playerMap.get(id))
+    if (resolvedManualSlots.some((id) => id === null)) return;
+    const selectedPlayers = resolvedManualSlots
+      .map((id) => (id !== null ? playerMap.get(id) : undefined))
       .filter((p): p is SessionPlayer => p !== undefined);
     if (selectedPlayers.length !== 4) return;
 
@@ -2304,12 +2482,13 @@ function SessionMatchContent() {
 
     setWaitingMatches((prev) => [...prev, newMatch]);
     upsertConfirmedHistory(newMatch, false);
-    setManualSelectedIds([]);
+    setManualSelectedSlots(EMPTY_MANUAL_SLOTS);
+    setTargetManualSlot(null);
     if (queueFilter !== "ALL" && queueFilter !== newMatch.matchType) {
       setQueueFilter("ALL");
     }
   }, [
-    manualSelectedIds,
+    resolvedManualSlots,
     playerMap,
     confirmedMatchHistory,
     upsertConfirmedHistory,
@@ -3148,7 +3327,7 @@ function SessionMatchContent() {
                 const next = !isAdmin;
                 setIsAdmin(next);
                 if (!next) {
-                  setManualSelectedIds([]);
+                  handleClearManualSlots();
                   setDraftMatch(null);
                 }
               }}
@@ -4080,14 +4259,14 @@ function SessionMatchContent() {
                 </h2>
                 <p className="text-sm text-zinc-400">
                   {isAdmin
-                    ? `클릭 시 수동매칭 선택 (${manualSelectedIds.length}/4명)`
+                    ? `클릭 시 A팀(1·2) → B팀(3·4) 배정 (${manualSelectedCount}/4명)`
                     : "휴식 및 퇴장 상태 전환이 가능합니다"}
                 </p>
               </div>
 
               {isAdmin && (
                 <div className="flex items-center gap-1.5">
-                  {manualSelectedIds.length === 4 && (
+                  {manualSelectedCount === 4 && (
                     <button
                       type="button"
                       onClick={handleCreateManualMatch}
@@ -4162,17 +4341,194 @@ function SessionMatchContent() {
                   ))}
                 </div>
 
-                {manualSelectedIds.length > 0 && (
+                {manualSelectedCount > 0 && (
                   <button
                     type="button"
-                    onClick={() => setManualSelectedIds([])}
+                    onClick={handleClearManualSlots}
                     className="text-xs text-zinc-400 hover:text-zinc-200"
                   >
-                    선택 해제 ({manualSelectedIds.length})
+                    선택 해제 ({manualSelectedCount})
                   </button>
                 )}
               </div>
             </div>
+
+            {/* 수동매칭 A팀 vs B팀 실시간 팀 구성 미니 프리뷰 */}
+            {isAdmin && (manualSelectedCount > 0 || targetManualSlot !== null) && (
+              <div className="mb-3 rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="font-bold text-zinc-100">
+                      수동매칭 팀 편성 ({manualSelectedCount}/4)
+                    </span>
+                    {manualSlotPreview.matchType && (
+                      <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold text-sky-300">
+                        {MATCH_TYPE_LABEL[manualSlotPreview.matchType]}
+                      </span>
+                    )}
+                    {manualSlotPreview.eloDiff !== null && (
+                      <span className="text-[11px] font-semibold text-zinc-300">
+                        {manualSlotPreview.isMixed ? "보정 " : ""}팀 편차{" "}
+                        {manualSlotPreview.eloDiff}점
+                      </span>
+                    )}
+                    {manualSlotPreview.hasAvoidConflict && (
+                      <span className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
+                        ⚠️ 기피 충돌
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {manualSelectedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleSwapManualTeams}
+                        className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-zinc-700"
+                        title="A팀과 B팀의 멤버를 맞바꿉니다"
+                      >
+                        A↔B 교대
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleClearManualSlots}
+                      className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-300 transition hover:bg-zinc-700"
+                    >
+                      초기화
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        teamKey: "A" as const,
+                        teamLabel: "A팀",
+                        avgElo: manualSlotPreview.teamAAvg,
+                        slotIndices: [0, 1] as const,
+                        boxClass:
+                          "border-emerald-500/35 bg-emerald-500/10",
+                        titleClass: "text-emerald-300",
+                        avgClass: "text-emerald-200/80",
+                        filledClass:
+                          "border-emerald-400/50 bg-emerald-500/20 text-emerald-50",
+                        badgeClass: "bg-emerald-400 text-zinc-950",
+                        activeEmptyClass:
+                          "border-emerald-400 bg-emerald-400/15 text-emerald-200",
+                        idleEmptyClass:
+                          "border-zinc-700 bg-zinc-800/60 text-zinc-400 hover:border-emerald-400/50 hover:text-emerald-200",
+                      },
+                      {
+                        teamKey: "B" as const,
+                        teamLabel: "B팀",
+                        avgElo: manualSlotPreview.teamBAvg,
+                        slotIndices: [2, 3] as const,
+                        boxClass:
+                          "border-violet-500/35 bg-violet-500/10",
+                        titleClass: "text-violet-300",
+                        avgClass: "text-violet-200/80",
+                        filledClass:
+                          "border-violet-400/50 bg-violet-500/20 text-violet-50",
+                        badgeClass: "bg-violet-400 text-zinc-950",
+                        activeEmptyClass:
+                          "border-violet-400 bg-violet-400/15 text-violet-200",
+                        idleEmptyClass:
+                          "border-zinc-700 bg-zinc-800/60 text-zinc-400 hover:border-violet-400/50 hover:text-violet-200",
+                      },
+                    ] as const
+                  ).map((teamCfg) => (
+                    <div
+                      key={teamCfg.teamKey}
+                      className={`space-y-1.5 rounded-lg border p-2 ${teamCfg.boxClass}`}
+                    >
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className={`font-extrabold ${teamCfg.titleClass}`}>
+                          {teamCfg.teamLabel}
+                        </span>
+                        {teamCfg.avgElo !== null && (
+                          <span className={teamCfg.avgClass}>
+                            {manualSlotPreview.isMixed ? "보정평균" : "평균"}{" "}
+                            {teamCfg.avgElo}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {teamCfg.slotIndices.map((slotIdx, subIdx) => {
+                          const slotLabel = `${teamCfg.teamKey}${subIdx + 1}`;
+                          const slotPlayer =
+                            manualSlotPreview.slotPlayers[slotIdx];
+
+                          if (slotPlayer) {
+                            return (
+                              <div
+                                key={slotIdx}
+                                className={`flex min-w-0 items-center justify-between gap-1 rounded-md border px-2 py-1 text-xs ${teamCfg.filledClass}`}
+                              >
+                                <div className="flex min-w-0 items-center gap-1">
+                                  <span
+                                    className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-extrabold ${teamCfg.badgeClass}`}
+                                  >
+                                    {slotLabel}
+                                  </span>
+                                  <span className="truncate font-bold">
+                                    {slotPlayer.name}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRemoveManualSlot(slotIdx)
+                                  }
+                                  aria-label={`${slotPlayer.name} ${slotLabel} 선택 해제`}
+                                  className="shrink-0 rounded px-1 text-[11px] font-bold text-zinc-300 transition hover:bg-black/30 hover:text-white"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            );
+                          }
+
+                          const isNextTarget = nextAutoSlotIndex === slotIdx;
+                          return (
+                            <button
+                              key={slotIdx}
+                              type="button"
+                              onClick={() => setTargetManualSlot(slotIdx)}
+                              className={`flex items-center justify-center gap-1 rounded-md border border-dashed px-2 py-1 text-[11px] font-semibold transition ${
+                                isNextTarget
+                                  ? teamCfg.activeEmptyClass
+                                  : teamCfg.idleEmptyClass
+                              }`}
+                            >
+                              <span>{slotLabel}</span>
+                              <span>·</span>
+                              <span>
+                                {isNextTarget ? "다음 선택" : "빈 자리"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {manualSelectedCount === 4 && (
+                  <div className="mt-2.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleCreateManualMatch}
+                      className="w-full rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-400 sm:w-auto"
+                    >
+                      선택 4인 매칭 등록
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {waitingPlayers.length === 0 ? (
               playerSearch.trim().length > 0 ? (
@@ -4202,16 +4558,39 @@ function SessionMatchContent() {
               )
             ) : (
               <div className="max-h-[460px] space-y-2 overflow-y-auto pr-1">
-                {waitingPlayers.map((player) => (
-                  <PlayerBlock
-                    key={player.id}
-                    player={player}
-                    selected={isAdmin && manualSelectedIds.includes(player.id)}
-                    onClick={
-                      isAdmin
-                        ? () => handleToggleManualSelect(player.id)
-                        : undefined
-                    }
+                {waitingPlayers.map((player) => {
+                  const slotIdx = isAdmin
+                    ? resolvedManualSlots.indexOf(player.id)
+                    : -1;
+                  const selectionTeam: "A" | "B" | undefined =
+                    slotIdx === 0 || slotIdx === 1
+                      ? "A"
+                      : slotIdx === 2 || slotIdx === 3
+                        ? "B"
+                        : undefined;
+                  const selectionSlotLabel =
+                    slotIdx === 0
+                      ? "A1"
+                      : slotIdx === 1
+                        ? "A2"
+                        : slotIdx === 2
+                          ? "B1"
+                          : slotIdx === 3
+                            ? "B2"
+                            : undefined;
+
+                  return (
+                    <PlayerBlock
+                      key={player.id}
+                      player={player}
+                      selected={slotIdx !== -1}
+                      selectionTeam={selectionTeam}
+                      selectionSlotLabel={selectionSlotLabel}
+                      onClick={
+                        isAdmin
+                          ? () => handleToggleManualSelect(player.id)
+                          : undefined
+                      }
                     actions={
                       <>
                         {player.cockSubmitted && (
@@ -4246,8 +4625,9 @@ function SessionMatchContent() {
                         </button>
                       </>
                     }
-                  />
-                ))}
+                    />
+                  );
+                })}
               </div>
             )}
           </section>

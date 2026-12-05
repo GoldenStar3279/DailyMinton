@@ -57,6 +57,8 @@ import {
   getEffectiveMatchingElo,
   hasAnyAvoidInGroup,
   hasAvoidConflict,
+  isBalancedGenderQuartet,
+  isPreferredPartnerPair,
   rematchByEloRanking,
   resolveDynamicHardBlockGap,
 } from "@/utils/matchingEngine";
@@ -1815,6 +1817,150 @@ function SessionMatchContent() {
     if (queueFilter === "ALL") return waitingMatches;
     return waitingMatches.filter((m) => m.matchType === queueFilter);
   }, [waitingMatches, queueFilter]);
+
+  const swapModalEvaluation = useMemo(() => {
+    if (!swapTarget) return null;
+
+    const targetMatch = swapTarget.isDraft
+      ? activeDraftMatch
+      : waitingMatches.find((m) => m.id === swapTarget.matchId);
+    if (!targetMatch) return null;
+
+    const oldPlayer = playerMap.get(swapTarget.oldPlayerId);
+    const isInTeamA = targetMatch.teamA.includes(swapTarget.oldPlayerId);
+    const myTeamIds = isInTeamA ? targetMatch.teamA : targetMatch.teamB;
+    const oppTeamIds = isInTeamA ? targetMatch.teamB : targetMatch.teamA;
+
+    const partnerId = myTeamIds.find((id) => id !== swapTarget.oldPlayerId);
+    const partnerPlayer =
+      partnerId !== undefined ? playerMap.get(partnerId) : undefined;
+    const oppPlayers = oppTeamIds
+      .map((id) => playerMap.get(id))
+      .filter((p): p is SessionPlayer => p !== undefined);
+
+    const remainingThreePlayers = [partnerPlayer, ...oppPlayers].filter(
+      (p): p is SessionPlayer => p !== undefined
+    );
+
+    const seenCandidateIds = new Set<number>();
+    const rawSwapCandidates: SessionPlayer[] = [];
+    const pushIfEligible = (p: SessionPlayer) => {
+      if (p.id === swapTarget.oldPlayerId) return;
+      if (reservedPlayerIds.has(p.id)) return;
+      if (seenCandidateIds.has(p.id)) return;
+      seenCandidateIds.add(p.id);
+      rawSwapCandidates.push(p);
+    };
+
+    players.forEach((p) => {
+      if (p.status === "WAITING") {
+        pushIfEligible(p);
+      }
+    });
+    courtOrderedPlayers.forEach((cp) => {
+      pushIfEligible(cp);
+    });
+
+    const avoidFreeCandidates = rawSwapCandidates.filter(
+      (candidate) =>
+        !remainingThreePlayers.some((rem) =>
+          hasAvoidConflict(candidate, rem, preferencesMap)
+        )
+    );
+
+    const evaluated = avoidFreeCandidates.map((candidate) => {
+      const nextFour =
+        partnerPlayer && oppPlayers.length === 2
+          ? isInTeamA
+            ? [partnerPlayer, candidate, oppPlayers[0], oppPlayers[1]]
+            : [oppPlayers[0], oppPlayers[1], partnerPlayer, candidate]
+          : [...remainingThreePlayers, candidate];
+
+      const nextType = detectMatchType(nextFour);
+      const isMixed = nextType === "MIXED_DOUBLE";
+      const isBalancedGender = isBalancedGenderQuartet(nextFour);
+      const scoreFn = (p: SessionPlayer) =>
+        isMixed ? getEffectiveMatchingElo(p) : Math.round(p.eloScore);
+
+      const myTeamAvg = partnerPlayer
+        ? Math.round((scoreFn(partnerPlayer) + scoreFn(candidate)) / 2)
+        : scoreFn(candidate);
+      const oppTeamAvg =
+        oppPlayers.length === 2
+          ? Math.round((scoreFn(oppPlayers[0]) + scoreFn(oppPlayers[1])) / 2)
+          : oppPlayers.length === 1
+            ? scoreFn(oppPlayers[0])
+            : scoreFn(candidate);
+      const projectedTeamDiff = Math.abs(myTeamAvg - oppTeamAvg);
+
+      const fourScores = nextFour.map(scoreFn);
+      const projectedGroupSpread =
+        Math.max(...fourScores) - Math.min(...fourScores);
+
+      const idealSeatScore =
+        partnerPlayer && oppPlayers.length === 2
+          ? oppTeamAvg * 2 - scoreFn(partnerPlayer)
+          : oppTeamAvg;
+      const seatScoreGap = Math.abs(scoreFn(candidate) - idealSeatScore);
+
+      const isPreferredPartner = partnerPlayer
+        ? isPreferredPartnerPair(partnerPlayer, candidate, preferencesMap, nextType)
+        : false;
+      const courtInfo = playerInGameCourtMap.get(candidate.id);
+
+      return {
+        candidate,
+        nextType,
+        isMixed,
+        isBalancedGender,
+        projectedTeamDiff,
+        projectedGroupSpread,
+        seatScoreGap,
+        isPreferredPartner,
+        courtInfo,
+      };
+    });
+
+    evaluated.sort((a, b) => {
+      if (a.isBalancedGender !== b.isBalancedGender) {
+        return a.isBalancedGender ? -1 : 1;
+      }
+      if (a.projectedTeamDiff !== b.projectedTeamDiff) {
+        return a.projectedTeamDiff - b.projectedTeamDiff;
+      }
+      if (a.projectedGroupSpread !== b.projectedGroupSpread) {
+        return a.projectedGroupSpread - b.projectedGroupSpread;
+      }
+      if (a.seatScoreGap !== b.seatScoreGap) {
+        return a.seatScoreGap - b.seatScoreGap;
+      }
+      if (a.isPreferredPartner !== b.isPreferredPartner) {
+        return a.isPreferredPartner ? -1 : 1;
+      }
+      const aWaiting = a.courtInfo ? 1 : 0;
+      const bWaiting = b.courtInfo ? 1 : 0;
+      if (aWaiting !== bWaiting) {
+        return aWaiting - bWaiting;
+      }
+      return a.candidate.lastWaitStartedAt - b.candidate.lastWaitStartedAt;
+    });
+
+    return {
+      targetMatch,
+      oldPlayer,
+      candidates: evaluated,
+    };
+  }, [
+    swapTarget,
+    activeDraftMatch,
+    waitingMatches,
+    playerMap,
+    reservedPlayerIds,
+    players,
+    courtOrderedPlayers,
+    preferencesMap,
+    playerInGameCourtMap,
+  ]);
 
   const cockSummary = useMemo(() => {
     const submittedList = players.filter((p) => p.cockSubmitted);
@@ -4847,76 +4993,99 @@ function SessionMatchContent() {
         title="대기 인원(또는 코트 선투입 인원)으로 멤버 교체"
       >
         <div className="space-y-3 text-sm">
-          <p className="text-xs text-zinc-400">
-            교체할 선수를 아래 명단에서 선택하세요.
-          </p>
-          {(() => {
-            const targetMatchForSwap = swapTarget?.isDraft
-              ? activeDraftMatch
-              : waitingMatches.find((m) => m.id === swapTarget?.matchId);
-            const remainingThreePlayers = targetMatchForSwap
-              ? [...targetMatchForSwap.teamA, ...targetMatchForSwap.teamB]
-                .filter((id) => id !== swapTarget?.oldPlayerId)
-                .map((id) => playerMap.get(id))
-                .filter((p): p is SessionPlayer => p !== undefined)
-              : [];
+          {swapModalEvaluation?.oldPlayer ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-2 text-xs">
+              <span className="text-zinc-300">
+                교체 대상:{" "}
+                <strong className="text-white">
+                  {swapModalEvaluation.oldPlayer.name}
+                </strong>{" "}
+                ({swapModalEvaluation.oldPlayer.grade}조 · ELO{" "}
+                {Math.round(swapModalEvaluation.oldPlayer.eloScore)})
+              </span>
+              <span className="font-semibold text-emerald-300">
+                레이팅 부합순(팀 편차 최소순) 정렬
+              </span>
+            </div>
+          ) : (
+            <p className="text-xs text-zinc-400">
+              교체할 선수를 아래 명단에서 선택하세요. (레이팅 부합순 정렬)
+            </p>
+          )}
+          {!swapModalEvaluation ||
+          swapModalEvaluation.candidates.length === 0 ? (
+            <div className="py-6 text-center text-xs text-zinc-500">
+              교체 가능한 후보 선수가 없습니다.
+            </div>
+          ) : (
+            <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+              {swapModalEvaluation.candidates.map((entry, idx) => {
+                const {
+                  candidate,
+                  isMixed,
+                  isBalancedGender,
+                  projectedTeamDiff,
+                  isPreferredPartner,
+                  courtInfo,
+                } = entry;
 
-            const rawSwapCandidates = [
-              ...waitingPlayers,
-              ...courtOrderedPlayers.filter(
-                (cp) => !reservedPlayerIds.has(cp.id)
-              ),
-            ];
+                const diffBadgeClass =
+                  projectedTeamDiff <= 30
+                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35"
+                    : projectedTeamDiff <= 80
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "bg-zinc-800 text-zinc-300";
 
-            // 남은 3명의 선수와 기피 관계가 있는 후보는 교체 목록에서도 보이지 않도록 필터링
-            const swapCandidates = rawSwapCandidates.filter(
-              (candidate) =>
-                !remainingThreePlayers.some((rem) =>
-                  hasAvoidConflict(candidate, rem, preferencesMap)
-                )
-            );
-            if (swapCandidates.length === 0) {
-              return (
-                <div className="py-6 text-center text-xs text-zinc-500">
-                  교체 가능한 후보 선수가 없습니다.
-                </div>
-              );
-            }
-            return (
-              <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-                {swapCandidates.map((candidate) => {
-                  const cInfo = playerInGameCourtMap.get(candidate.id);
-                  return (
-                    <PlayerBlock
-                      key={candidate.id}
-                      player={candidate}
-                      compact
-                      actions={
-                        <div className="flex items-center gap-1.5">
-                          {cInfo ? (
-                            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-bold text-amber-300">
-                              {cInfo.courtNumber}번코트·{cInfo.entryRank}순번
-                            </span>
-                          ) : (
-                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
-                              선수현황 대기
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleReplaceMember(candidate.id)}
-                            className="rounded-md bg-[#5a9cf8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#488be8]"
-                          >
-                            이 선수로 교체
-                          </button>
-                        </div>
-                      }
-                    />
-                  );
-                })}
-              </div>
-            );
-          })()}
+                return (
+                  <PlayerBlock
+                    key={candidate.id}
+                    player={candidate}
+                    compact
+                    actions={
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {idx === 0 && isBalancedGender && (
+                          <span className="rounded bg-amber-400/25 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-200">
+                            최적
+                          </span>
+                        )}
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${diffBadgeClass}`}
+                        >
+                          {isMixed ? "보정 " : ""}팀 편차 {projectedTeamDiff}점
+                        </span>
+                        {isPreferredPartner && (
+                          <span className="rounded bg-indigo-500/25 px-1.5 py-0.5 text-[11px] font-bold text-indigo-200">
+                            🤝 파트너
+                          </span>
+                        )}
+                        {!isBalancedGender && (
+                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
+                            성별 3:1
+                          </span>
+                        )}
+                        {courtInfo ? (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-bold text-amber-300">
+                            {courtInfo.courtNumber}번코트·{courtInfo.entryRank}순번
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
+                            선수현황 대기
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleReplaceMember(candidate.id)}
+                          className="rounded-md bg-[#5a9cf8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#488be8]"
+                        >
+                          이 선수로 교체
+                        </button>
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </div>
+          )}
         </div>
       </Modal>
 

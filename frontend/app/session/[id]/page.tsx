@@ -1525,6 +1525,7 @@ function SessionMatchContent() {
           preferredType: queueFilter,
           preferencesMap,
           stepIndex: rematchStep,
+          existingId: `cond-plan-c${courtMatch.courtNumber ?? idx}-${courtMatch.id}`,
           matchHistory: confirmedMatchHistory,
           activeEligiblePoolSize,
           thresholds: hardBlockThresholds,
@@ -4552,13 +4553,13 @@ function SessionMatchContent() {
                           <span className="text-[11px] font-bold text-amber-200/80">
                             코트별 잠정안:
                           </span>
-                          {conditionalCourtPlans.map((plan) => {
+                          {conditionalCourtPlans.map((plan, idx) => {
                             const isSelected =
                               activeDraftMatch.sourceCourtNumber ===
                               plan.sourceCourtNumber;
                             return (
                               <button
-                                key={plan.id}
+                                key={`cond-tab-${plan.sourceCourtNumber ?? idx}`}
                                 type="button"
                                 onClick={() => {
                                   setSelectedPlanCourtNumber(

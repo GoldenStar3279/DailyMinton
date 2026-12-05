@@ -28,7 +28,33 @@ import type {
   MeetupScheduleDto,
   MemberDto,
 } from "@/types/home";
+import {
+  pruneCancelledParticipantsFromSnapshot,
+  type PruneSessionParticipantsOptions,
+} from "@/utils/matchingEngine";
 import { getKstNowParts } from "@/utils/monthlyRanking";
+
+function syncHomeRosterToLocalSessionStorage(
+  meetupId: number,
+  options: PruneSessionParticipantsOptions
+) {
+  if (typeof window === "undefined") return;
+  try {
+    const sessionKey = `dailyminton_session_state_${meetupId}`;
+    const rawSession = localStorage.getItem(sessionKey);
+    if (!rawSession) return;
+    const parsed = JSON.parse(rawSession) as Record<string, unknown>;
+    const { nextState, changed } = pruneCancelledParticipantsFromSnapshot(
+      parsed as Parameters<typeof pruneCancelledParticipantsFromSnapshot>[0],
+      options
+    );
+    if (changed) {
+      localStorage.setItem(sessionKey, JSON.stringify(nextState));
+    }
+  } catch {
+    // ignore
+  }
+}
 
 type MainTabType = "홈" | "랭킹" | "회원관리" | "프로필";
 type RankingSubTab = "OVERALL" | "MONTHLY";
@@ -54,6 +80,7 @@ export default function HomePage() {
     }
     return [];
   });
+  const meetupsRef = useRef<MeetupScheduleDto[]>(meetups);
   const [members, setMembers] = useState<MemberDto[]>([]);
 
   // 신입 회원 추가 모달 상태
@@ -69,17 +96,32 @@ export default function HomePage() {
     bio: "안녕하세요! 데일리민턴 신입 회원입니다.",
   });
 
+  useEffect(() => {
+    meetupsRef.current = meetups;
+  }, [meetups]);
+
   const updateMeetupsWithStorage = useCallback(
     (updater: (prev: MeetupScheduleDto[]) => MeetupScheduleDto[]) => {
-      setMeetups((prev) => {
-        const next = updater(prev);
+      let base = meetupsRef.current;
+      if (base.length === 0 && typeof window !== "undefined") {
         try {
-          sessionStorage.setItem("dailyminton_meetups", JSON.stringify(next));
+          const saved = sessionStorage.getItem("dailyminton_meetups");
+          if (saved) {
+            const parsed = JSON.parse(saved) as MeetupScheduleDto[];
+            if (Array.isArray(parsed)) base = parsed;
+          }
         } catch {
           // ignore
         }
-        return next;
-      });
+      }
+      const next = updater(base);
+      meetupsRef.current = next;
+      setMeetups(next);
+      try {
+        sessionStorage.setItem("dailyminton_meetups", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
     },
     []
   );
@@ -92,6 +134,7 @@ export default function HomePage() {
         if (saved) {
           const parsed = JSON.parse(saved) as MeetupScheduleDto[];
           if (Array.isArray(parsed) && parsed.length > 0) {
+            meetupsRef.current = parsed;
             setMeetups(parsed);
           }
         }
@@ -129,14 +172,38 @@ export default function HomePage() {
           data: { source?: string; meetups?: MeetupScheduleDto[] } | null
         ) => {
           if (data?.source === "db" && Array.isArray(data.meetups)) {
-            const dbMeetups = data.meetups;
-            setMeetups(dbMeetups);
+            const now = Date.now();
+            const mergedMeetups = data.meetups.map((dbMeetup) => {
+              try {
+                const localTs = Number(
+                  sessionStorage.getItem(
+                    `dailyminton_meetup_local_ts_${dbMeetup.id}`
+                  ) || 0
+                );
+                if (now - localTs < 5000) {
+                  const cachedRaw = sessionStorage.getItem(
+                    `dailyminton_meetup_${dbMeetup.id}`
+                  );
+                  if (cachedRaw) {
+                    const cached = JSON.parse(cachedRaw) as MeetupScheduleDto;
+                    if (cached && cached.id === dbMeetup.id) {
+                      return cached;
+                    }
+                  }
+                }
+              } catch {
+                // ignore
+              }
+              return dbMeetup;
+            });
+            meetupsRef.current = mergedMeetups;
+            setMeetups(mergedMeetups);
             try {
               sessionStorage.setItem(
                 "dailyminton_meetups",
-                JSON.stringify(dbMeetups)
+                JSON.stringify(mergedMeetups)
               );
-              dbMeetups.forEach((m) => {
+              mergedMeetups.forEach((m) => {
                 sessionStorage.setItem(
                   `dailyminton_meetup_${m.id}`,
                   JSON.stringify(m)
@@ -269,6 +336,7 @@ export default function HomePage() {
     (meetupId: number) => {
       const myMemberId = 3; // 기본 로그인 사용자(한태호)
       let syncedNextIds: number[] | null = null;
+      let cancelledSelf = false;
 
       updateMeetupsWithStorage((prev) =>
         prev.map((m) => {
@@ -281,6 +349,7 @@ export default function HomePage() {
           if (m.isJoined || alreadyIn) {
             const nextIds = currentIds.filter((id) => id !== myMemberId);
             syncedNextIds = nextIds;
+            cancelledSelf = true;
             nextMeetup = {
               ...m,
               isJoined: false,
@@ -292,6 +361,7 @@ export default function HomePage() {
             if (currentIds.length + guestCount >= m.maxParticipants) return m;
             const nextIds = [...currentIds, myMemberId];
             syncedNextIds = nextIds;
+            cancelledSelf = false;
             nextMeetup = {
               ...m,
               isJoined: true,
@@ -308,12 +378,22 @@ export default function HomePage() {
               `dailyminton_meetup_${meetupId}`,
               JSON.stringify(nextMeetup)
             );
+            sessionStorage.setItem(
+              `dailyminton_meetup_local_ts_${meetupId}`,
+              String(Date.now())
+            );
           } catch {
             // ignore
           }
           return nextMeetup;
         })
       );
+
+      if (cancelledSelf) {
+        syncHomeRosterToLocalSessionStorage(meetupId, {
+          removeMemberId: myMemberId,
+        });
+      }
 
       if (syncedNextIds !== null) {
         fetch("/api/meetups", {
@@ -337,6 +417,7 @@ export default function HomePage() {
   const handleToggleMemberParticipation = useCallback(
     (meetupId: number, memberId: number) => {
       let syncedNextIds: number[] | null = null;
+      let wasCancelled = false;
 
       updateMeetupsWithStorage((prev) =>
         prev.map((m) => {
@@ -348,6 +429,7 @@ export default function HomePage() {
             return m;
           }
 
+          wasCancelled = exists;
           const nextIds = exists
             ? currentIds.filter((id) => id !== memberId)
             : [...currentIds, memberId];
@@ -363,12 +445,22 @@ export default function HomePage() {
               `dailyminton_meetup_${meetupId}`,
               JSON.stringify(nextMeetup)
             );
+            sessionStorage.setItem(
+              `dailyminton_meetup_local_ts_${meetupId}`,
+              String(Date.now())
+            );
           } catch {
             // ignore
           }
           return nextMeetup;
         })
       );
+
+      if (wasCancelled) {
+        syncHomeRosterToLocalSessionStorage(meetupId, {
+          removeMemberId: memberId,
+        });
+      }
 
       if (syncedNextIds !== null) {
         fetch("/api/meetups", {
@@ -391,9 +483,12 @@ export default function HomePage() {
   // 정모 참가자 현황 모달에서 게스트 참가 취소
   const handleRemoveGuestParticipation = useCallback(
     (meetupId: number, guestId: number) => {
+      let removedGuestName: string | undefined;
       updateMeetupsWithStorage((prev) =>
         prev.map((m) => {
           if (m.id !== meetupId) return m;
+          const targetGuest = (m.guests || []).find((g) => g.id === guestId);
+          if (targetGuest) removedGuestName = targetGuest.name;
           const nextGuests = (m.guests || []).filter((g) => g.id !== guestId);
           const nextMeetup: MeetupScheduleDto = {
             ...m,
@@ -406,6 +501,10 @@ export default function HomePage() {
               `dailyminton_meetup_${meetupId}`,
               JSON.stringify(nextMeetup)
             );
+            sessionStorage.setItem(
+              `dailyminton_meetup_local_ts_${meetupId}`,
+              String(Date.now())
+            );
           } catch {
             // ignore
           }
@@ -413,9 +512,15 @@ export default function HomePage() {
         })
       );
 
+      syncHomeRosterToLocalSessionStorage(meetupId, {
+        removeGuestId: guestId,
+        removeGuestName: removedGuestName,
+      });
+
       fetch("/api/meetups", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
+        keepalive: true,
         body: JSON.stringify({
           action: "remove_guest",
           meetupId,

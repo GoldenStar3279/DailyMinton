@@ -3,6 +3,7 @@ import type {
   Gender,
   Grade,
   MeetupScheduleDto,
+  MemberPreferenceDto,
   MemberRole,
 } from "./home";
 
@@ -25,6 +26,7 @@ export interface SessionPlayer {
   name: string;
   nickname: string;
   isGuest: boolean;
+  guestRegisteredInMatchBoard?: boolean;
   role: MemberRole;
   gender: Gender;
   grade: Grade;
@@ -150,6 +152,7 @@ export interface PersistedSessionState {
   draftMatch: MatchGame | null;
   endedCourtContext?: EndedCourtContextSnapshot | null;
   selectedPlanCourtNumber?: number | null;
+  guestPreferences?: Record<number, MemberPreferenceDto>;
   dismissedAutoReservationSig: string | null;
   rematchStep: number;
   confirmedMatchHistory: ConfirmedMatchHistoryEntry[];

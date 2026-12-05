@@ -15,9 +15,11 @@ import type {
   MemberDto,
   MemberPreferenceDto,
 } from "@/types/home";
+import { extractMemberOnlyPreferences } from "@/utils/matchingEngine";
 
 interface ProfileSectionProps {
   members: MemberDto[];
+  externalPreferencesMap?: Record<number, MemberPreferenceDto>;
   onUpdateMemberProfile: (
     memberId: number,
     updates: {
@@ -35,6 +37,20 @@ interface ProfileSectionProps {
   ) => void;
 }
 
+function matchesMemberSearch(m: MemberDto, rawKeyword: string): boolean {
+  const kw = rawKeyword.trim().toLowerCase();
+  if (!kw) return true;
+  const genderLabel = m.gender === "FEMALE" ? "여" : "남";
+  const gradeLabel = `${m.grade}조`;
+  return (
+    m.name.toLowerCase().includes(kw) ||
+    m.nickname.toLowerCase().includes(kw) ||
+    gradeLabel.toLowerCase().includes(kw) ||
+    genderLabel.includes(kw) ||
+    (Boolean(m.isGuest) && "게스트".includes(kw))
+  );
+}
+
 /**
  * 모든 회원이 접근 가능한 프로필 컴포넌트 (메인 화면 프로필 탭 & 경기 진행 중 프로필 설정 모달 공용)
  * - 희망 파트너 지정: 검색 기반 선택 (남성: 남복 1명 + 혼복 1명 총 2명 / 여성: 여복 1명 + 혼복 1명 총 2명)
@@ -43,6 +59,7 @@ interface ProfileSectionProps {
  */
 const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
   members,
+  externalPreferencesMap,
   onUpdateMemberProfile,
   onPreferencesUpdated,
 }) => {
@@ -79,20 +96,16 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
   const switcherListboxId = useId();
   const switcherSearchId = useId();
 
-  const filteredSwitcherMembers = useMemo(() => {
-    const keyword = memberPickerSearch.trim().toLowerCase();
-    if (!keyword) return members;
-    return members.filter((m) => {
-      const genderLabel = m.gender === "FEMALE" ? "여" : "남";
-      const gradeLabel = `${m.grade}조`;
-      return (
-        m.name.toLowerCase().includes(keyword) ||
-        m.nickname.toLowerCase().includes(keyword) ||
-        gradeLabel.toLowerCase().includes(keyword) ||
-        genderLabel.includes(keyword)
-      );
-    });
-  }, [members, memberPickerSearch]);
+  const filteredSwitcherMembers = useMemo(
+    () => members.filter((m) => matchesMemberSearch(m, memberPickerSearch)),
+    [members, memberPickerSearch]
+  );
+
+  const guestMemberIdSet = useMemo(
+    () => new Set(members.filter((m) => m.isGuest).map((m) => m.id)),
+    [members]
+  );
+  const effectivePreferencesMap = externalPreferencesMap ?? preferencesMap;
 
   useEffect(() => {
     if (!isMemberPickerOpen) return;
@@ -122,8 +135,9 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
     };
   }, [isMemberPickerOpen]);
 
-  // DB에서 전체 선호/기피 데이터 로드
+  // DB에서 전체 선호/기피 데이터 로드 (외부 제어 맵 미전달 시에만 내부 로드)
   useEffect(() => {
+    if (externalPreferencesMap !== undefined) return;
     let isMounted = true;
     fetch("/api/preferences", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
@@ -148,7 +162,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [externalPreferencesMap]);
 
   const memberMap = useMemo(() => {
     const map = new Map<number, MemberDto>();
@@ -175,14 +189,14 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
       };
     }
     return (
-      preferencesMap[currentMember.id] ?? {
+      effectivePreferencesMap[currentMember.id] ?? {
         memberId: currentMember.id,
         sameGenderPartnerId: null,
         mixedPartnerId: null,
         avoidMemberIds: [],
       }
     );
-  }, [currentMember, preferencesMap]);
+  }, [currentMember, effectivePreferencesMap]);
 
   const handleSelectProfileMember = (nextId: number) => {
     setSelectedMemberId(nextId);
@@ -197,73 +211,88 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
     setSavedNotice(null);
   };
 
-  // 선호/기피 변경 시 즉시 상태 + localStorage + PostgreSQL DB 저장
+  // 선호/기피 변경 시 즉시 상태 + localStorage(회원분) + PostgreSQL DB(회원분) 저장
+  // (게스트 관련 설정은 onPreferencesUpdated를 통해 세션 상태/DB에도 실시간 반영)
   const savePreferenceUpdate = (nextPref: MemberPreferenceDto) => {
     if (!currentMember) return;
     const nextMap = {
-      ...preferencesMap,
+      ...effectivePreferencesMap,
       [currentMember.id]: nextPref,
     };
-    setPreferencesMap(nextMap);
+    if (externalPreferencesMap === undefined) {
+      setPreferencesMap(nextMap);
+    }
     onPreferencesUpdated?.(nextMap);
 
+    const memberOnlyMap = extractMemberOnlyPreferences(
+      nextMap,
+      guestMemberIdSet
+    );
     try {
-      localStorage.setItem("dailyminton_preferences", JSON.stringify(nextMap));
+      localStorage.setItem(
+        "dailyminton_preferences",
+        JSON.stringify(memberOnlyMap)
+      );
     } catch {
       // ignore
     }
 
-    fetch("/api/preferences", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        memberId: currentMember.id,
-        memberGender: currentMember.gender,
-        sameGenderPartnerId: nextPref.sameGenderPartnerId,
-        mixedPartnerId: nextPref.mixedPartnerId,
-        avoidMemberIds: nextPref.avoidMemberIds,
-      }),
-    }).catch(() => {
-      // ignore
-    });
+    if (!currentMember.isGuest) {
+      const dbSafeSamePartner =
+        nextPref.sameGenderPartnerId &&
+        !guestMemberIdSet.has(nextPref.sameGenderPartnerId)
+          ? nextPref.sameGenderPartnerId
+          : null;
+      const dbSafeMixedPartner =
+        nextPref.mixedPartnerId &&
+        !guestMemberIdSet.has(nextPref.mixedPartnerId)
+          ? nextPref.mixedPartnerId
+          : null;
+      const dbSafeAvoidIds = nextPref.avoidMemberIds.filter(
+        (id) => !guestMemberIdSet.has(id)
+      );
+
+      fetch("/api/preferences", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          memberId: currentMember.id,
+          memberGender: currentMember.gender,
+          sameGenderPartnerId: dbSafeSamePartner,
+          mixedPartnerId: dbSafeMixedPartner,
+          avoidMemberIds: dbSafeAvoidIds,
+        }),
+      }).catch(() => {
+        // ignore
+      });
+    }
   };
 
-  // 1) 남복(또는 여복) 파트너検索 후보 (본인 제외, 동성만, 기피인원 제외)
+  // 1) 남복(또는 여복) 파트너 검색 후보 (본인 제외, 동성만, 기피인원 제외)
   const sameGenderCandidates = useMemo(() => {
     if (!currentMember) return [];
-    const kw = samePartnerSearch.trim().toLowerCase();
     return members.filter((m) => {
       if (m.id === currentMember.id) return false;
       if (m.gender !== currentMember.gender) return false;
       if (currentPref.avoidMemberIds.includes(m.id)) return false;
-      if (!kw) return true;
-      return (
-        m.name.toLowerCase().includes(kw) ||
-        m.nickname.toLowerCase().includes(kw)
-      );
+      return matchesMemberSearch(m, samePartnerSearch);
     });
   }, [currentMember, members, samePartnerSearch, currentPref.avoidMemberIds]);
 
   // 2) 혼복 파트너 검색 후보 (본인 제외, 이성만, 기피인원 제외)
   const mixedGenderCandidates = useMemo(() => {
     if (!currentMember) return [];
-    const kw = mixedPartnerSearch.trim().toLowerCase();
     return members.filter((m) => {
       if (m.id === currentMember.id) return false;
       if (m.gender === currentMember.gender) return false;
       if (currentPref.avoidMemberIds.includes(m.id)) return false;
-      if (!kw) return true;
-      return (
-        m.name.toLowerCase().includes(kw) ||
-        m.nickname.toLowerCase().includes(kw)
-      );
+      return matchesMemberSearch(m, mixedPartnerSearch);
     });
   }, [currentMember, members, mixedPartnerSearch, currentPref.avoidMemberIds]);
 
   // 3) 기피 인원 검색 후보 (본인 제외, 이미 지정된 기피 인원 및 파트너 제외)
   const avoidCandidates = useMemo(() => {
     if (!currentMember) return [];
-    const kw = avoidSearch.trim().toLowerCase();
     return members.filter((m) => {
       if (m.id === currentMember.id) return false;
       if (currentPref.avoidMemberIds.includes(m.id)) return false;
@@ -273,11 +302,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
       ) {
         return false;
       }
-      if (!kw) return true;
-      return (
-        m.name.toLowerCase().includes(kw) ||
-        m.nickname.toLowerCase().includes(kw)
-      );
+      return matchesMemberSearch(m, avoidSearch);
     });
   }, [currentMember, members, avoidSearch, currentPref]);
 
@@ -412,6 +437,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
               className="flex w-full sm:min-w-[14rem] items-center justify-between gap-2 rounded-lg border border-zinc-700 bg-[#151821] px-3 py-1.5 text-xs font-semibold text-zinc-100 outline-none transition hover:border-zinc-500 focus-visible:border-[#5a9cf8] focus-visible:ring-2 focus-visible:ring-[#5a9cf8]/40"
             >
               <span className="truncate">
+                {currentMember.isGuest ? "[게스트] " : ""}
                 {currentMember.name} (
                 {currentMember.gender === "FEMALE" ? "여" : "남"} ·{" "}
                 {currentMember.grade}조)
@@ -433,7 +459,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
             </button>
 
             {isMemberPickerOpen && (
-              <div className="absolute left-0 top-full z-40 mt-1.5 w-full min-w-[16rem] sm:w-72 rounded-xl border border-zinc-700 bg-[#151821] p-2 shadow-2xl shadow-black/70">
+              <div className="absolute left-0 top-full z-40 mt-1.5 w-full min-w-[14rem] max-w-[calc(100vw-3rem)] sm:w-72 rounded-xl border border-zinc-700 bg-[#151821] p-2 shadow-2xl shadow-black/70">
                 <label htmlFor={switcherSearchId} className="sr-only">
                   프로필 조회 회원 검색
                 </label>
@@ -487,10 +513,15 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                               : "text-zinc-200 hover:bg-zinc-800/80"
                           }`}
                         >
-                          <span className="truncate">
-                            {m.name}
+                          <span className="flex min-w-0 items-center gap-1.5 truncate">
+                            {m.isGuest && (
+                              <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                                게스트
+                              </span>
+                            )}
+                            <span className="truncate">{m.name}</span>
                             {m.nickname && m.nickname !== m.name ? (
-                              <span className="ml-1 text-[11px] font-normal text-zinc-400">
+                              <span className="shrink-0 text-[11px] font-normal text-zinc-400">
                                 ({m.nickname})
                               </span>
                             ) : null}
@@ -545,6 +576,11 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
 
           <div>
             <div className="flex flex-wrap items-center gap-2">
+              {currentMember.isGuest && (
+                <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-2 py-0.5 text-xs font-bold text-amber-300 ring-1 ring-amber-400/40">
+                  게스트
+                </span>
+              )}
               <span className="text-lg font-bold text-white">
                 {currentMember.name}
               </span>
@@ -558,12 +594,14 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
               />
             </div>
             <p className="mt-1 text-xs text-zinc-300">
-              가입일: {currentMember.joinedAt} · 인사말: {currentMember.bio}
+              {currentMember.isGuest
+                ? "정모 게스트 참가자 · 이번 정모에서 희망 파트너·기피 인원 설정 가능"
+                : `가입일: ${currentMember.joinedAt} · 인사말: ${currentMember.bio}`}
             </p>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center justify-center gap-3 sm:gap-4 rounded-xl border border-zinc-800/80 bg-[#0d0f14]/80 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-center gap-2 sm:gap-4 rounded-xl border border-zinc-800/80 bg-[#0d0f14]/80 px-2.5 py-2.5 sm:px-4 sm:py-3">
           <div className="text-center">
             <div className="whitespace-nowrap text-[11px] text-zinc-400">
               순수 ELO
@@ -625,8 +663,13 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
             </div>
 
             {samePartnerMember ? (
-              <div className="flex items-center justify-between rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-2">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {samePartnerMember.isGuest && (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                      게스트
+                    </span>
+                  )}
                   <span className="text-sm font-bold text-white">
                     {samePartnerMember.name}
                   </span>
@@ -639,7 +682,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => handleSelectSamePartner(null)}
-                  className="rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-zinc-900"
+                  className="shrink-0 whitespace-nowrap rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-zinc-900"
                 >
                   ✕ 해제
                 </button>
@@ -657,7 +700,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                     onChange={(e) => setSamePartnerSearch(e.target.value)}
                     placeholder={`${sameDoubleLabel}로 지정할 ${
                       isMale ? "남성" : "여성"
-                    } 회원 이름·닉네임 검색...`}
+                    } 회원·게스트 검색...`}
                     className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#5a9cf8]"
                   />
                 </search>
@@ -671,10 +714,15 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                     sameGenderCandidates.map((candidate) => (
                       <div
                         key={candidate.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
                       >
                         <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <span className="shrink-0 whitespace-nowrap font-bold text-zinc-100">
+                          {candidate.isGuest && (
+                            <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                              게스트
+                            </span>
+                          )}
+                          <span className="min-w-0 max-w-full truncate font-bold text-zinc-100">
                             {candidate.name}
                           </span>
                           <GenderBadge
@@ -710,8 +758,13 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
             </div>
 
             {mixedPartnerMember ? (
-              <div className="flex items-center justify-between rounded-lg border border-pink-400/40 bg-pink-500/15 px-3 py-2">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pink-400/40 bg-pink-500/15 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {mixedPartnerMember.isGuest && (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                      게스트
+                    </span>
+                  )}
                   <span className="text-sm font-bold text-white">
                     {mixedPartnerMember.name}
                   </span>
@@ -724,7 +777,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => handleSelectMixedPartner(null)}
-                  className="rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-zinc-900"
+                  className="shrink-0 whitespace-nowrap rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-zinc-900"
                 >
                   ✕ 해제
                 </button>
@@ -742,7 +795,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                     onChange={(e) => setMixedPartnerSearch(e.target.value)}
                     placeholder={`혼복 파트너로 지정할 ${
                       isMale ? "여성" : "남성"
-                    } 회원 이름·닉네임 검색...`}
+                    } 회원·게스트 검색...`}
                     className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#5a9cf8]"
                   />
                 </search>
@@ -756,10 +809,15 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                     mixedGenderCandidates.map((candidate) => (
                       <div
                         key={candidate.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
                       >
                         <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <span className="shrink-0 whitespace-nowrap font-bold text-zinc-100">
+                          {candidate.isGuest && (
+                            <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                              게스트
+                            </span>
+                          )}
+                          <span className="min-w-0 max-w-full truncate font-bold text-zinc-100">
                             {candidate.name}
                           </span>
                           <GenderBadge
@@ -822,12 +880,17 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                   return (
                     <li
                       key={avoidId}
-                      className="flex items-center justify-between rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs"
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-[11px] text-rose-300">
                           {idx + 1}.
                         </span>
+                        {avoided.isGuest && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                            게스트
+                          </span>
+                        )}
                         <span className="font-bold text-white">
                           {avoided.name}
                         </span>
@@ -840,7 +903,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                       <button
                         type="button"
                         onClick={() => handleRemoveAvoidMember(avoidId)}
-                        className="rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-200 transition hover:bg-zinc-900"
+                        className="shrink-0 whitespace-nowrap rounded bg-zinc-900/80 px-2.5 py-1 text-xs font-semibold text-rose-200 transition hover:bg-zinc-900"
                       >
                         ✕ 해제
                       </button>
@@ -866,7 +929,7 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                 placeholder={
                   currentPref.avoidMemberIds.length >= 3
                     ? "기피 인원 최대 3명이 모두 지정되었습니다."
-                    : "기피할 회원 이름 또는 닉네임 검색..."
+                    : "기피할 회원·게스트 이름 또는 닉네임 검색..."
                 }
                 className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
               />
@@ -881,10 +944,15 @@ const ProfileSectionComponent: React.FC<ProfileSectionProps> = ({
                 avoidCandidates.map((candidate) => (
                   <div
                     key={candidate.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#151821] px-3 py-2 text-xs"
                   >
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="shrink-0 whitespace-nowrap font-bold text-zinc-100">
+                      {candidate.isGuest && (
+                        <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                          게스트
+                        </span>
+                      )}
+                      <span className="min-w-0 max-w-full truncate font-bold text-zinc-100">
                         {candidate.name}
                       </span>
                       <GenderBadge

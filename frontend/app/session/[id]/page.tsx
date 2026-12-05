@@ -52,6 +52,8 @@ import {
   DEFAULT_HARD_BLOCK_THRESHOLDS,
   detectMatchType,
   evaluateCoPlayerHistory,
+  extractGuestOnlyPreferences,
+  extractMemberOnlyPreferences,
   generateAutoMatchDraft,
   generateConditionalCourtMixPlan,
   getAdjustedGradeLabel,
@@ -60,6 +62,7 @@ import {
   hasAvoidConflict,
   isBalancedGenderQuartet,
   isPreferredPartnerPair,
+  mergeMemberAndGuestPreferences,
   rematchByEloRanking,
   resolveDynamicHardBlockGap,
   revalidateOrReplanEndedCourtMatch,
@@ -240,6 +243,13 @@ function normalizeSessionPlayers(players: SessionPlayer[]): SessionPlayer[] {
 
     return {
       ...p,
+      ...(p.isGuest
+        ? {
+            guestRegisteredInMatchBoard: Boolean(
+              p.guestRegisteredInMatchBoard
+            ),
+          }
+        : { guestRegisteredInMatchBoard: undefined }),
       status: normalizedStatus,
       eloScore: Math.max(
         MIN_ELO_SCORE,
@@ -392,6 +402,10 @@ function repairSessionConsistency(params: {
   const repairedPlayerMap = new Map<number, SessionPlayer>();
   repairedPlayers.forEach((p) => repairedPlayerMap.set(p.id, p));
 
+  const hasUnreservedWaiting = repairedPlayers.some(
+    (p) => p.status === "WAITING" && !waitingPlayerIds.has(p.id)
+  );
+
   let repairedDraft: MatchGame | null = params.draftMatch;
   if (repairedDraft) {
     const ids = [...repairedDraft.teamA, ...repairedDraft.teamB];
@@ -399,6 +413,9 @@ function repairSessionConsistency(params: {
       ids.length === 4 &&
       new Set(ids).size === 4 &&
       !ids.some((id) => waitingPlayerIds.has(id)) &&
+      (!repairedDraft.isReservedMatch ||
+        Boolean(params.endedCourtContext) ||
+        hasUnreservedWaiting) &&
       ids.every((id) => {
         const p = repairedPlayerMap.get(id);
         if (!p) return false;
@@ -515,6 +532,7 @@ function serializeCoreSessionState(
     draftMatch: state.draftMatch,
     endedCourtContext: state.endedCourtContext ?? null,
     selectedPlanCourtNumber: state.selectedPlanCourtNumber ?? null,
+    guestPreferences: state.guestPreferences ?? {},
     dismissedAutoReservationSig: state.dismissedAutoReservationSig,
     rematchStep: state.rematchStep,
     confirmedMatchHistory: state.confirmedMatchHistory,
@@ -532,7 +550,8 @@ function reconcileSessionPlayersWithDb(
   effectiveParticipantIds: number[],
   effectiveGuests: MeetupGuestDto[],
   cachedEloMap: Record<string, number>,
-  preserveSnapshotPlayers: boolean
+  preserveSnapshotPlayers: boolean,
+  pruneMissingArrived = false
 ): SessionPlayer[] {
   if (!preserveSnapshotPlayers && basePlayers.length === 0) {
     const baseTime = Date.now() - 3600 * 1000;
@@ -615,11 +634,29 @@ function reconcileSessionPlayersWithDb(
     };
   });
 
+  const allowedMemberIds = new Set(effectiveParticipantIds);
+  const allowedGuestNames = new Set(effectiveGuests.map((g) => g.name));
+  const syncedPlayers = pruneMissingArrived
+    ? updated.filter((p) => {
+        // 정모 참가자 현황에서 참가 취소된 미출석(ARRIVED) 회원·게스트는 세션 현황판에서도 제거
+        if (p.status !== "ARRIVED" || p.cockSubmitted) return true;
+        if (p.isGuest) {
+          return (
+            Boolean(p.guestRegisteredInMatchBoard) ||
+            allowedGuestNames.has(p.name)
+          );
+        }
+        return p.memberId ? allowedMemberIds.has(p.memberId) : true;
+      })
+    : updated;
+
   const existingIds = new Set(
-    updated.filter((p) => !p.isGuest && p.memberId).map((p) => p.memberId!)
+    syncedPlayers
+      .filter((p) => !p.isGuest && p.memberId)
+      .map((p) => p.memberId!)
   );
   const existingGuestNames = new Set(
-    updated.filter((p) => p.isGuest).map((p) => p.name)
+    syncedPlayers.filter((p) => p.isGuest).map((p) => p.name)
   );
   const additions: SessionPlayer[] = [];
 
@@ -679,7 +716,9 @@ function reconcileSessionPlayersWithDb(
     });
   });
 
-  return additions.length > 0 ? [...updated, ...additions] : updated;
+  return additions.length > 0
+    ? [...syncedPlayers, ...additions]
+    : syncedPlayers;
 }
 
 function SessionMatchContent() {
@@ -844,12 +883,28 @@ function SessionMatchContent() {
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isEndSessionModalOpen, setIsEndSessionModalOpen] = useState(false);
 
-  // 회원별 희망 파트너(남복/여복 1명, 혼복 1명) 및 기피 인원(최대 3명) 실시간 맵
-  const [preferencesMap, setPreferencesMap] = useState<
+  // 정식 회원 DB/로컬 선호·기피 설정과 현재 정모 게스트 선호·기피 설정을 분리 관리 후 안전 병합
+  const [dbPreferencesMap, setDbPreferencesMap] = useState<
+    Record<number, MemberPreferenceDto>
+  >({});
+  const [guestPreferences, setGuestPreferences] = useState<
     Record<number, MemberPreferenceDto>
   >({});
 
-  // 로컬 캐시 및 DB에서 전체 회원의 최신 파트너/기피 설정 로드
+  const guestIdSet = useMemo(() => {
+    const set = new Set<number>();
+    players.forEach((p) => {
+      if (p.isGuest) set.add(p.id);
+    });
+    return set;
+  }, [players]);
+
+  const preferencesMap = useMemo(
+    () => mergeMemberAndGuestPreferences(dbPreferencesMap, guestPreferences),
+    [dbPreferencesMap, guestPreferences]
+  );
+
+  // 로컬 캐시 및 DB에서 정식 회원의 최신 파트너/기피 설정 로드 (세션 게스트 설정과는 독립 병합)
   useEffect(() => {
     let isMounted = true;
     queueMicrotask(() => {
@@ -862,7 +917,7 @@ function SessionMatchContent() {
             MemberPreferenceDto
           >;
           if (parsed && typeof parsed === "object") {
-            setPreferencesMap((prev) => ({ ...parsed, ...prev }));
+            setDbPreferencesMap((prev) => ({ ...parsed, ...prev }));
           }
         }
       } catch {
@@ -874,7 +929,7 @@ function SessionMatchContent() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data: Record<number, MemberPreferenceDto> | null) => {
         if (!isMounted || !data || typeof data !== "object") return;
-        setPreferencesMap((prev) => ({ ...prev, ...data }));
+        setDbPreferencesMap((prev) => ({ ...prev, ...data }));
       })
       .catch(() => {
         // ignore
@@ -972,6 +1027,13 @@ function SessionMatchContent() {
         typeof snap.selectedPlanCourtNumber === "number"
           ? snap.selectedPlanCourtNumber
           : null;
+      const snapshotGuestIds = new Set(
+        repaired.players.filter((p) => p.isGuest).map((p) => p.id)
+      );
+      const nextGuestPreferences =
+        snap.guestPreferences && typeof snap.guestPreferences === "object"
+          ? extractGuestOnlyPreferences(snap.guestPreferences, snapshotGuestIds)
+          : {};
       const nextDismissed = snap.dismissedAutoReservationSig ?? null;
       const nextRematchStep =
         typeof snap.rematchStep === "number" &&
@@ -997,6 +1059,7 @@ function SessionMatchContent() {
       setDraftMatch(nextDraft);
       setEndedCourtContext(nextEndedCourtContext);
       setSelectedPlanCourtNumber(nextSelectedPlanCourt);
+      setGuestPreferences(nextGuestPreferences);
       setDismissedAutoReservationSig(nextDismissed);
       setRematchStep(nextRematchStep);
       setConfirmedMatchHistory(nextHistory);
@@ -1021,6 +1084,7 @@ function SessionMatchContent() {
           draftMatch: nextDraft,
           endedCourtContext: nextEndedCourtContext,
           selectedPlanCourtNumber: nextSelectedPlanCourt,
+          guestPreferences: nextGuestPreferences,
           dismissedAutoReservationSig: nextDismissed,
           rematchStep: nextRematchStep,
           confirmedMatchHistory: nextHistory,
@@ -1049,6 +1113,7 @@ function SessionMatchContent() {
         draftMatch: nextDraft,
         endedCourtContext: nextEndedCourtContext,
         selectedPlanCourtNumber: nextSelectedPlanCourt,
+        guestPreferences: nextGuestPreferences,
         dismissedAutoReservationSig: nextDismissed,
         rematchStep: nextRematchStep,
         confirmedMatchHistory: nextHistory,
@@ -1111,10 +1176,6 @@ function SessionMatchContent() {
             ? meetupRes.meetups[0]
             : null;
 
-        if (loadedMeetup) {
-          setDbMeetup(loadedMeetup);
-        }
-
         const fallbackMeetup = resolveInitialMeetup(meetupId);
         const urlSearch =
           typeof window !== "undefined"
@@ -1129,12 +1190,47 @@ function SessionMatchContent() {
                 .filter((n) => Number.isInteger(n) && n > 0)
             : fallbackMeetup.participantIds || [];
 
-        const effectiveParticipantIds = loadedMeetup
-          ? loadedMeetup.participantIds || []
-          : fallbackParticipantIds;
-        const effectiveGuests = loadedMeetup
-          ? loadedMeetup.guests || []
-          : fallbackMeetup.guests || [];
+        let localMeetupTs = 0;
+        try {
+          if (typeof window !== "undefined") {
+            localMeetupTs = Number(
+              sessionStorage.getItem(
+                `dailyminton_meetup_local_ts_${meetupId}`
+              ) || 0
+            );
+          }
+        } catch {
+          localMeetupTs = 0;
+        }
+        const preferLocalFallbackRoster =
+          localMeetupTs > 0 && Date.now() - localMeetupTs < 5000;
+
+        const effectiveParticipantIds = preferLocalFallbackRoster
+          ? fallbackMeetup.participantIds || []
+          : loadedMeetup
+            ? loadedMeetup.participantIds || []
+            : fallbackParticipantIds;
+        const effectiveGuests = preferLocalFallbackRoster
+          ? fallbackMeetup.guests || []
+          : loadedMeetup
+            ? loadedMeetup.guests || []
+            : fallbackMeetup.guests || [];
+        const authoritativeMeetup = loadedMeetup
+          ? preferLocalFallbackRoster
+            ? {
+                ...loadedMeetup,
+                participantIds: effectiveParticipantIds,
+                guests: effectiveGuests,
+                currentParticipants:
+                  effectiveParticipantIds.length + effectiveGuests.length,
+              }
+            : loadedMeetup
+          : null;
+        if (authoritativeMeetup) {
+          setDbMeetup(authoritativeMeetup);
+        }
+        const canPruneArrived =
+          Boolean(loadedMeetup) || preferLocalFallbackRoster;
 
         const cachedEloMap = readLocalMemberElos();
         const cachedLogs = readCachedDecisionLogs();
@@ -1168,7 +1264,8 @@ function SessionMatchContent() {
             effectiveParticipantIds,
             effectiveGuests,
             cachedEloMap,
-            true
+            true,
+            canPruneArrived
           );
           const hasReconciledDiff =
             JSON.stringify(reconciledPlayers) !==
@@ -1177,7 +1274,9 @@ function SessionMatchContent() {
             {
               ...dbSnapshot,
               meetupSnapshot:
-                loadedMeetup ?? dbSnapshot.meetupSnapshot ?? fallbackMeetup,
+                authoritativeMeetup ??
+                dbSnapshot.meetupSnapshot ??
+                fallbackMeetup,
             },
             reconciledPlayers,
             cachedLogs,
@@ -1188,7 +1287,7 @@ function SessionMatchContent() {
         }
 
         if (latestLocalTimestamp > 0) {
-          // 로컬 스냅샷(또는 이미 발생한 사용자 조작)이 DB보다 최신이면 현재 진행 상태를 유지하며 회원 메타정보/신규 참가자만 병합
+          // 로컬 스냅샷(또는 이미 발생한 사용자 조작)이 DB보다 최신이면 현재 진행 상태를 유지하며 회원 메타정보/신규 참가자/미출석 취소자를 병합
           setPlayers((prev) =>
             reconcileSessionPlayersWithDb(
               prev,
@@ -1196,7 +1295,8 @@ function SessionMatchContent() {
               effectiveParticipantIds,
               effectiveGuests,
               cachedEloMap,
-              true
+              true,
+              canPruneArrived
             )
           );
           if (
@@ -1230,6 +1330,7 @@ function SessionMatchContent() {
           draftMatch: null,
           endedCourtContext: null,
           selectedPlanCourtNumber: null,
+          guestPreferences: {},
           dismissedAutoReservationSig: null,
           rematchStep: 0,
           confirmedMatchHistory: [],
@@ -1263,6 +1364,7 @@ function SessionMatchContent() {
       draftMatch,
       endedCourtContext,
       selectedPlanCourtNumber,
+      guestPreferences,
       dismissedAutoReservationSig,
       rematchStep,
       confirmedMatchHistory,
@@ -1312,6 +1414,7 @@ function SessionMatchContent() {
     draftMatch,
     endedCourtContext,
     selectedPlanCourtNumber,
+    guestPreferences,
     dismissedAutoReservationSig,
     rematchStep,
     confirmedMatchHistory,
@@ -1450,15 +1553,17 @@ function SessionMatchContent() {
   const hasEmptyActiveCourt = emptyActiveCourts.length > 0;
 
   // 조건부 혼합 잠정안(예약매칭) 활성화 조건:
-  // 진행 중인 코트가 있고, (현재 비어 있는 활성 코트가 없거나 OR 대기 풀 인원이 4명 미만일 때)
+  // 선수현황(대기 인원)에 최소 1명 이상 남아 있고, 진행 중인 코트가 있으며,
+  // (현재 비어 있는 활성 코트가 없거나 OR 대기 풀 인원이 4명 미만일 때)
   const isConditionalMixMode = useMemo(
     () =>
+      unassignedWaitingPool.length > 0 &&
       orderedActiveCourtMatches.length > 0 &&
       (!hasEmptyActiveCourt || unassignedWaitingPool.length < 4),
     [
+      unassignedWaitingPool.length,
       orderedActiveCourtMatches.length,
       hasEmptyActiveCourt,
-      unassignedWaitingPool.length,
     ]
   );
 
@@ -1589,6 +1694,9 @@ function SessionMatchContent() {
       const isDraftValid =
         draftPlayers.length === 4 &&
         new Set(draftPlayers.map((p) => p.id)).size === 4 &&
+        (!draftMatch.isReservedMatch ||
+          endedCourtContext !== null ||
+          unassignedWaitingPool.length > 0) &&
         draftPlayers.every(
           (p) =>
             !confirmedReservedIds.has(p.id) &&
@@ -2574,8 +2682,9 @@ function SessionMatchContent() {
       return;
     }
 
-    // 3) 모든 코트가 진행 중이거나 대기 인원이 4명 미만이면 코트 투입 순번 기반 조건부 혼합 잠정안 생성
+    // 3) 선수현황에 최소 1명 이상 남아 있고 모든 코트가 진행 중이거나 대기 인원이 4명 미만이면 코트 투입 순번 기반 조건부 혼합 잠정안 생성
     if (
+      unassignedWaitingPool.length > 0 &&
       orderedActiveCourtMatches.length > 0 &&
       unassignedWaitingPool.length + courtOrderedPlayers.length >= 4
     ) {
@@ -2638,6 +2747,11 @@ function SessionMatchContent() {
         setDraftMatch(generated);
         return;
       }
+    }
+
+    if (unassignedWaitingPool.length === 0) {
+      alert("현재 선수현황에 대기 중인 인원이 없습니다.");
+      return;
     }
 
     alert(
@@ -3575,6 +3689,10 @@ function SessionMatchContent() {
           `dailyminton_meetup_${meetupId}`,
           JSON.stringify(updatedMeetup)
         );
+        sessionStorage.setItem(
+          `dailyminton_meetup_local_ts_${meetupId}`,
+          String(Date.now())
+        );
         const listSaved = sessionStorage.getItem("dailyminton_meetups");
         const baseList = listSaved
           ? (JSON.parse(listSaved) as MeetupScheduleDto[])
@@ -3625,6 +3743,7 @@ function SessionMatchContent() {
       name: guestForm.name.trim(),
       nickname: guestForm.name.trim(),
       isGuest: true,
+      guestRegisteredInMatchBoard: true,
       role: "MEMBER",
       gender: guestForm.gender,
       grade: guestForm.grade,
@@ -3652,6 +3771,9 @@ function SessionMatchContent() {
       ageGroup: "30S",
       injuryLevel: "NONE",
     });
+    setCockToastMessage(
+      `${newGuest.name} 게스트가 등록되었습니다. 상단 [프로필 · 파트너/기피 설정]에서도 희망 파트너·기피 인원으로 지정할 수 있습니다.`
+    );
     setIsGuestModalOpen(false);
   };
 
@@ -3821,7 +3943,7 @@ function SessionMatchContent() {
               onClick={() => {
                 setSwapTarget({ matchId, isDraft, oldPlayerId: pid });
               }}
-              className="shrink-0 whitespace-nowrap rounded bg-zinc-900/70 px-2 py-0.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+              className="shrink-0 whitespace-nowrap rounded bg-zinc-900/70 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
             >
               교체
             </button>
@@ -3845,11 +3967,38 @@ function SessionMatchContent() {
         );
       }
     });
-    if (liveEloByMemberId.size === 0) return clubMembers;
-    return clubMembers.map((m) => {
-      const liveElo = liveEloByMemberId.get(m.id);
-      return typeof liveElo === "number" ? { ...m, eloScore: liveElo } : m;
-    });
+
+    const regularMembers =
+      liveEloByMemberId.size === 0
+        ? clubMembers
+        : clubMembers.map((m) => {
+            const liveElo = liveEloByMemberId.get(m.id);
+            return typeof liveElo === "number" ? { ...m, eloScore: liveElo } : m;
+          });
+
+    const guestMembers: MemberDto[] = players
+      .filter(
+        (p) =>
+          p.isGuest && p.guestRegisteredInMatchBoard === true && p.status !== "LEFT"
+      )
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        nickname: p.nickname || p.name,
+        role: "MEMBER",
+        gender: p.gender,
+        grade: p.grade,
+        ageGroup: p.ageGroup,
+        bio: "이번 정모에 등록된 게스트 참가자입니다.",
+        joinedAt: "게스트",
+        injuryLevel: p.injuryLevel ?? "NONE",
+        eloScore: Math.max(MIN_ELO_SCORE, Math.round(p.eloScore)),
+        avatarGradient: getAvatarGradientByGender(p.gender, "MEMBER"),
+        avatarEmoji: "🏸",
+        isGuest: true,
+      }));
+
+    return [...guestMembers, ...regularMembers];
   }, [clubMembers, players]);
 
   return (
@@ -4301,7 +4450,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleFinishCourtMatch(currentMatch.id, null)
                               }
-                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
+                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
                             >
                               승패미입력
                             </button>
@@ -4310,7 +4459,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleUnassignCourtMatch(currentMatch.id)
                               }
-                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-amber-300 transition hover:bg-zinc-700"
+                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-zinc-700"
                             >
                               전원미배정
                             </button>
@@ -5848,11 +5997,43 @@ function SessionMatchContent() {
         <div className="max-h-[80vh] overflow-x-hidden overflow-y-auto pr-1">
           <ProfileSection
             members={profileModalMembers}
+            externalPreferencesMap={preferencesMap}
             onUpdateMemberProfile={(memberId, updates) => {
+              const targetGuest = players.find(
+                (p) => p.isGuest && p.id === memberId
+              );
               const nextGrade = updates.grade;
+
+              if (targetGuest) {
+                const nextPlayers = players.map((p) =>
+                  p.id === memberId && p.isGuest
+                    ? {
+                        ...p,
+                        name: updates.name ?? p.name,
+                        nickname: updates.nickname ?? p.nickname,
+                        gender: updates.gender ?? p.gender,
+                        grade: updates.grade ?? p.grade,
+                        ageGroup: updates.ageGroup ?? p.ageGroup,
+                        injuryLevel: updates.injuryLevel ?? p.injuryLevel,
+                        ...(nextGrade
+                          ? {
+                              eloScore: resolveEloAfterGradeChange(
+                                p.eloScore,
+                                nextGrade
+                              ),
+                            }
+                          : {}),
+                      }
+                    : p
+                );
+                setPlayers(nextPlayers);
+                syncSessionPlayersToHomeMeetup(nextPlayers);
+                return;
+              }
+
               if (nextGrade) {
                 const targetMember = profileModalMembers.find(
-                  (m) => m.id === memberId
+                  (m) => m.id === memberId && !m.isGuest
                 );
                 const nextEloScore = resolveEloAfterGradeChange(
                   targetMember?.eloScore ??
@@ -5944,7 +6125,12 @@ function SessionMatchContent() {
                 });
             }}
             onPreferencesUpdated={(nextMap) => {
-              setPreferencesMap(nextMap);
+              setDbPreferencesMap(
+                extractMemberOnlyPreferences(nextMap, guestIdSet)
+              );
+              setGuestPreferences(
+                extractGuestOnlyPreferences(nextMap, guestIdSet)
+              );
               if (draftMatch) {
                 if (endedCourtContext) {
                   const endedSet = new Set(endedCourtContext.endedPlayerIds);

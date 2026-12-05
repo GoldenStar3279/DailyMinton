@@ -9,6 +9,42 @@ import type {
   MeetupGuestDto,
   MeetupScheduleDto,
 } from "@/types/home";
+import {
+  pruneCancelledParticipantsFromSnapshot,
+  type PruneSessionParticipantsOptions,
+} from "@/utils/matchingEngine";
+
+async function pruneSessionLiveStateInDb(
+  queryable: Pick<Pool, "query">,
+  meetupId: number,
+  options: PruneSessionParticipantsOptions
+): Promise<void> {
+  try {
+    const res = await queryable.query<{ state_json: Record<string, unknown> }>(
+      "SELECT state_json FROM session_live_states WHERE meetup_id = $1;",
+      [meetupId]
+    );
+    const current = res.rows[0]?.state_json;
+    if (!current) return;
+
+    const { nextState, changed } = pruneCancelledParticipantsFromSnapshot(
+      current as Parameters<typeof pruneCancelledParticipantsFromSnapshot>[0],
+      options
+    );
+    if (!changed) return;
+
+    await queryable.query(
+      `
+      UPDATE session_live_states
+      SET state_json = $2::jsonb, updated_at = now()
+      WHERE meetup_id = $1;
+      `,
+      [meetupId, JSON.stringify(nextState)]
+    );
+  } catch {
+    // session_live_states 테이블 미생성 등 예외 시 정모 참가자 변경 트랜잭션에 영향 주지 않음
+  }
+}
 
 interface SessionDbRow {
   id: number;
@@ -431,6 +467,9 @@ export async function PATCH(request: Request) {
           "DELETE FROM session_participants WHERE session_id = $1 AND member_id = $2;",
           [meetupId, memberId]
         );
+        await pruneSessionLiveStateInDb(pool, meetupId, {
+          removeMemberId: memberId,
+        });
       } else {
         const client = await pool.connect();
         try {
@@ -442,6 +481,11 @@ export async function PATCH(request: Request) {
     } else if (body.action === "remove_guest") {
       const guestId = Number(body.guestId);
       if (Number.isInteger(guestId) && guestId > 0) {
+        const guestNameRes = await pool.query<{ name: string }>(
+          "SELECT name FROM guests WHERE id = $1 AND session_id = $2;",
+          [guestId, meetupId]
+        );
+        const removedGuestName = guestNameRes.rows[0]?.name;
         await pool.query(
           "DELETE FROM session_participants WHERE session_id = $1 AND guest_id = $2;",
           [meetupId, guestId]
@@ -450,9 +494,15 @@ export async function PATCH(request: Request) {
           "DELETE FROM guests WHERE id = $1 AND session_id = $2;",
           [guestId, meetupId]
         );
+        await pruneSessionLiveStateInDb(pool, meetupId, {
+          removeGuestId: guestId,
+          removeGuestName: removedGuestName,
+        });
       }
     } else if (body.action === "sync_session_players") {
       const client = await pool.connect();
+      let syncedValidMemberIds: number[] | undefined;
+      let syncedValidGuestNames: string[] | undefined;
       try {
         await client.query("BEGIN");
 
@@ -464,6 +514,7 @@ export async function PATCH(request: Request) {
                 .filter((id) => Number.isInteger(id) && id > 0)
             )
           );
+          syncedValidMemberIds = validMemberIds;
           if (validMemberIds.length === 0) {
             await client.query(
               "DELETE FROM session_participants WHERE session_id = $1 AND participant_type = 'MEMBER';",
@@ -484,6 +535,7 @@ export async function PATCH(request: Request) {
         }
 
         if (Array.isArray(body.guests)) {
+          syncedValidGuestNames = body.guests.map((g) => g.name);
           const defaultAdminId = await resolveDefaultAdminId(client);
           await client.query(
             "DELETE FROM session_participants WHERE session_id = $1 AND participant_type = 'GUEST';",
@@ -543,6 +595,20 @@ export async function PATCH(request: Request) {
         throw err;
       } finally {
         client.release();
+      }
+
+      if (
+        syncedValidMemberIds !== undefined ||
+        syncedValidGuestNames !== undefined
+      ) {
+        await pruneSessionLiveStateInDb(pool, meetupId, {
+          ...(syncedValidMemberIds !== undefined
+            ? { validMemberIds: syncedValidMemberIds }
+            : {}),
+          ...(syncedValidGuestNames !== undefined
+            ? { validGuestNames: syncedValidGuestNames }
+            : {}),
+        });
       }
     }
 

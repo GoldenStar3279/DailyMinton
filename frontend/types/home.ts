@@ -55,6 +55,7 @@ export interface MemberDto {
   eloScore?: number; // 실시간 반영되는 순수 ELO 레이팅 점수
   avatarGradient: string;
   avatarEmoji: string;
+  isGuest?: boolean;
 }
 
 /**

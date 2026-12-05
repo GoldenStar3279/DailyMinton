@@ -1348,6 +1348,13 @@ export function generateConditionalCourtMixPlan(
     endedCourtSourceIds,
   } = options;
 
+  if (
+    waitingPlayers.length === 0 &&
+    (!endedCourtSourceIds || endedCourtSourceIds.size === 0)
+  ) {
+    return null;
+  }
+
   if (lockedKeepPlayers.length > 0 && hasAnyAvoidInGroup(lockedKeepPlayers, preferencesMap)) {
     return null;
   }
@@ -1925,4 +1932,324 @@ export function generateReservationMatchDraft(
     thresholds,
     preferMix: true,
   });
+}
+
+/**
+ * 전체 선호/기피 맵에서 정식 회원 간(DB 외래키 안전) 선호/기피만 분리 추출합니다.
+ */
+export function extractMemberOnlyPreferences(
+  prefsMap: Record<number, MemberPreferenceDto>,
+  guestIdSet: ReadonlySet<number>
+): Record<number, MemberPreferenceDto> {
+  const result: Record<number, MemberPreferenceDto> = {};
+  for (const [key, pref] of Object.entries(prefsMap)) {
+    const memberId = Number(key);
+    if (!Number.isInteger(memberId) || memberId <= 0 || guestIdSet.has(memberId)) {
+      continue;
+    }
+    const sameGenderPartnerId =
+      pref.sameGenderPartnerId && !guestIdSet.has(pref.sameGenderPartnerId)
+        ? pref.sameGenderPartnerId
+        : null;
+    const mixedPartnerId =
+      pref.mixedPartnerId && !guestIdSet.has(pref.mixedPartnerId)
+        ? pref.mixedPartnerId
+        : null;
+    const avoidMemberIds = Array.isArray(pref.avoidMemberIds)
+      ? pref.avoidMemberIds.filter((id) => !guestIdSet.has(id)).slice(0, 3)
+      : [];
+
+    if (
+      sameGenderPartnerId !== null ||
+      mixedPartnerId !== null ||
+      avoidMemberIds.length > 0
+    ) {
+      result[memberId] = {
+        memberId,
+        sameGenderPartnerId,
+        mixedPartnerId,
+        avoidMemberIds,
+      };
+    }
+  }
+  return result;
+}
+
+/**
+ * 전체 선호/기피 맵에서 게스트 관련(게스트 본인 또는 게스트를 지정한 회원) 선호/기피만 분리 추출합니다.
+ */
+export function extractGuestOnlyPreferences(
+  prefsMap: Record<number, MemberPreferenceDto>,
+  guestIdSet: ReadonlySet<number>
+): Record<number, MemberPreferenceDto> {
+  const result: Record<number, MemberPreferenceDto> = {};
+  for (const [key, pref] of Object.entries(prefsMap)) {
+    const memberId = Number(key);
+    if (!Number.isInteger(memberId) || memberId <= 0) continue;
+
+    const isSelfGuest = guestIdSet.has(memberId);
+    const sameGenderPartnerId =
+      pref.sameGenderPartnerId &&
+      (isSelfGuest || guestIdSet.has(pref.sameGenderPartnerId))
+        ? pref.sameGenderPartnerId
+        : null;
+    const mixedPartnerId =
+      pref.mixedPartnerId && (isSelfGuest || guestIdSet.has(pref.mixedPartnerId))
+        ? pref.mixedPartnerId
+        : null;
+    const avoidMemberIds = Array.isArray(pref.avoidMemberIds)
+      ? pref.avoidMemberIds
+          .filter((id) => isSelfGuest || guestIdSet.has(id))
+          .slice(0, 3)
+      : [];
+
+    if (
+      sameGenderPartnerId !== null ||
+      mixedPartnerId !== null ||
+      avoidMemberIds.length > 0
+    ) {
+      result[memberId] = {
+        memberId,
+        sameGenderPartnerId,
+        mixedPartnerId,
+        avoidMemberIds,
+      };
+    }
+  }
+  return result;
+}
+
+/**
+ * 정식 회원 DB 선호/기피와 세션 게스트 선호/기피를 충돌 없이 병합합니다.
+ */
+export function mergeMemberAndGuestPreferences(
+  memberPrefs: Record<number, MemberPreferenceDto>,
+  guestPrefs: Record<number, MemberPreferenceDto>
+): Record<number, MemberPreferenceDto> {
+  const merged: Record<number, MemberPreferenceDto> = {};
+
+  for (const [key, pref] of Object.entries(memberPrefs)) {
+    const id = Number(key);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    merged[id] = {
+      memberId: id,
+      sameGenderPartnerId: pref.sameGenderPartnerId ?? null,
+      mixedPartnerId: pref.mixedPartnerId ?? null,
+      avoidMemberIds: Array.isArray(pref.avoidMemberIds)
+        ? [...pref.avoidMemberIds]
+        : [],
+    };
+  }
+
+  for (const [key, gPref] of Object.entries(guestPrefs)) {
+    const id = Number(key);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const existing = merged[id];
+    if (!existing) {
+      merged[id] = {
+        memberId: id,
+        sameGenderPartnerId: gPref.sameGenderPartnerId ?? null,
+        mixedPartnerId: gPref.mixedPartnerId ?? null,
+        avoidMemberIds: Array.isArray(gPref.avoidMemberIds)
+          ? [...gPref.avoidMemberIds].slice(0, 3)
+          : [],
+      };
+    } else {
+      merged[id] = {
+        memberId: id,
+        sameGenderPartnerId:
+          gPref.sameGenderPartnerId ?? existing.sameGenderPartnerId ?? null,
+        mixedPartnerId:
+          gPref.mixedPartnerId ?? existing.mixedPartnerId ?? null,
+        avoidMemberIds: Array.from(
+          new Set([
+            ...(existing.avoidMemberIds ?? []),
+            ...(gPref.avoidMemberIds ?? []),
+          ])
+        ).slice(0, 3),
+      };
+    }
+  }
+
+  return merged;
+}
+
+export interface PruneSessionParticipantsOptions {
+  validMemberIds?: number[];
+  validGuestNames?: string[];
+  removeMemberId?: number;
+  removeGuestId?: number;
+  removeGuestName?: string;
+}
+
+/**
+ * 홈 화면(참가자 현황 취소 등)에서 정모 참가 명단이 줄어들었을 때
+ * 저장된 세션 상태(localStorage / session_live_states)의 참석예정자·대기 인원에서도 즉시 제외합니다.
+ * (현재 코트에서 경기 중인 IN_GAME 선수는 안전을 위해 유지)
+ */
+export function pruneCancelledParticipantsFromSnapshot<
+  TState extends {
+    updatedAt?: number;
+    players?: Array<{
+      id: number;
+      memberId?: number;
+      isGuest?: boolean;
+      name?: string;
+      status?: string;
+    }>;
+    waitingMatches?: Array<{ teamA: [number, number]; teamB: [number, number] }>;
+    draftMatch?: { teamA: [number, number]; teamB: [number, number] } | null;
+    endedCourtContext?: {
+      courtNumber: number;
+      endedPlayerIds: number[];
+      plan: { teamA: [number, number]; teamB: [number, number] } | null;
+      notice?: string;
+    } | null;
+    manualSelectedIds?: number[];
+    guestPreferences?: Record<number, MemberPreferenceDto>;
+  },
+>(state: TState, options: PruneSessionParticipantsOptions): {
+  nextState: TState;
+  changed: boolean;
+} {
+  if (!state || !Array.isArray(state.players)) {
+    return { nextState: state, changed: false };
+  }
+
+  const validMemberSet = options.validMemberIds
+    ? new Set(options.validMemberIds)
+    : null;
+  const validGuestNameSet = options.validGuestNames
+    ? new Set(options.validGuestNames)
+    : null;
+
+  const removedPlayerIds = new Set<number>();
+  const nextPlayers = state.players.filter((p) => {
+    if (p.status === "IN_GAME") return true;
+
+    if (!p.isGuest) {
+      const mId = p.memberId ?? p.id;
+      const hitByExplicit =
+        typeof options.removeMemberId === "number" &&
+        (mId === options.removeMemberId || p.id === options.removeMemberId);
+      const hitByValidSet =
+        validMemberSet !== null && !validMemberSet.has(mId);
+      if (hitByExplicit || hitByValidSet) {
+        removedPlayerIds.add(p.id);
+        return false;
+      }
+      return true;
+    }
+
+    const hitGuestExplicit =
+      (typeof options.removeGuestId === "number" &&
+        (p.id === options.removeGuestId ||
+          p.id === 1_000_000_000 + options.removeGuestId)) ||
+      (options.removeGuestName !== undefined &&
+        p.name === options.removeGuestName);
+    const hitGuestValidSet =
+      validGuestNameSet !== null &&
+      p.name !== undefined &&
+      !validGuestNameSet.has(p.name);
+    if (hitGuestExplicit || hitGuestValidSet) {
+      removedPlayerIds.add(p.id);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedPlayerIds.size === 0) {
+    return { nextState: state, changed: false };
+  }
+
+  const hasRemovedInMatch = (m: {
+    teamA: [number, number];
+    teamB: [number, number];
+  }) =>
+    m.teamA.some((id) => removedPlayerIds.has(id)) ||
+    m.teamB.some((id) => removedPlayerIds.has(id));
+
+  const nextWaitingMatches = Array.isArray(state.waitingMatches)
+    ? state.waitingMatches.filter((m) => !hasRemovedInMatch(m))
+    : state.waitingMatches;
+
+  const nextDraftMatch =
+    state.draftMatch && hasRemovedInMatch(state.draftMatch)
+      ? null
+      : state.draftMatch;
+
+  let nextEndedCourtContext = state.endedCourtContext;
+  if (nextEndedCourtContext) {
+    const filteredEndedIds = Array.isArray(
+      nextEndedCourtContext.endedPlayerIds
+    )
+      ? nextEndedCourtContext.endedPlayerIds.filter(
+          (id) => !removedPlayerIds.has(id)
+        )
+      : [];
+    const nextPlan =
+      nextEndedCourtContext.plan && hasRemovedInMatch(nextEndedCourtContext.plan)
+        ? null
+        : nextEndedCourtContext.plan;
+    nextEndedCourtContext =
+      filteredEndedIds.length === 0 && !nextPlan && !nextEndedCourtContext.notice
+        ? null
+        : {
+            ...nextEndedCourtContext,
+            endedPlayerIds: filteredEndedIds,
+            plan: nextPlan,
+          };
+  }
+
+  const nextManualSelectedIds = Array.isArray(state.manualSelectedIds)
+    ? state.manualSelectedIds.map((id) => (removedPlayerIds.has(id) ? 0 : id))
+    : state.manualSelectedIds;
+
+  let nextGuestPreferences = state.guestPreferences;
+  if (nextGuestPreferences && typeof nextGuestPreferences === "object") {
+    const cleaned: Record<number, MemberPreferenceDto> = {};
+    for (const [k, pref] of Object.entries(nextGuestPreferences)) {
+      const id = Number(k);
+      if (removedPlayerIds.has(id)) continue;
+      const sameGenderPartnerId =
+        pref.sameGenderPartnerId &&
+        !removedPlayerIds.has(pref.sameGenderPartnerId)
+          ? pref.sameGenderPartnerId
+          : null;
+      const mixedPartnerId =
+        pref.mixedPartnerId && !removedPlayerIds.has(pref.mixedPartnerId)
+          ? pref.mixedPartnerId
+          : null;
+      const avoidMemberIds = Array.isArray(pref.avoidMemberIds)
+        ? pref.avoidMemberIds.filter((aid) => !removedPlayerIds.has(aid))
+        : [];
+      if (
+        sameGenderPartnerId !== null ||
+        mixedPartnerId !== null ||
+        avoidMemberIds.length > 0
+      ) {
+        cleaned[id] = {
+          memberId: id,
+          sameGenderPartnerId,
+          mixedPartnerId,
+          avoidMemberIds,
+        };
+      }
+    }
+    nextGuestPreferences = cleaned;
+  }
+
+  return {
+    nextState: {
+      ...state,
+      updatedAt: Date.now(),
+      players: nextPlayers,
+      waitingMatches: nextWaitingMatches,
+      draftMatch: nextDraftMatch,
+      endedCourtContext: nextEndedCourtContext,
+      manualSelectedIds: nextManualSelectedIds,
+      guestPreferences: nextGuestPreferences,
+    },
+    changed: true,
+  };
 }

@@ -3307,13 +3307,13 @@ function SessionMatchContent() {
               : "border-sky-400/35 bg-sky-500/15 text-sky-100"
             }`}
         >
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <span className="truncate font-bold">{p.name}</span>
-            <span className="rounded bg-black/35 px-1.5 py-0.5 text-xs font-semibold">
+            <span className="shrink-0 whitespace-nowrap rounded bg-black/35 px-1.5 py-0.5 text-xs font-semibold">
               {gradeLabel}
             </span>
             <span
-              className={`rounded px-1.5 py-0.5 text-xs font-bold ${isFemale
+              className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-bold ${isFemale
                   ? "bg-pink-400/20 text-pink-200"
                   : "bg-sky-400/25 text-sky-200"
                 }`}
@@ -3323,7 +3323,7 @@ function SessionMatchContent() {
             {/* [명세 6번] 운영진용 매칭 다양성 보조 지표: 선수 카드에 최근 5경기 내 현재 조합과의 동반 횟수 표시 */}
             {typeof recentOverlapCount === "number" && (
               <span
-                className={`rounded px-1.5 py-0.5 text-xs font-bold ${recentOverlapCount > 0
+                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-bold ${recentOverlapCount > 0
                     ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/40"
                     : "bg-emerald-500/20 text-emerald-200"
                   }`}
@@ -3334,17 +3334,17 @@ function SessionMatchContent() {
             )}
             {isReservedMatch &&
               (inGameCourtInfo ? (
-                <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-xs font-bold text-amber-200 ring-1 ring-amber-400/40">
+                <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/25 px-1.5 py-0.5 text-xs font-bold text-amber-200 ring-1 ring-amber-400/40">
                   {inGameCourtInfo.courtNumber}번코트·투입
                   {inGameCourtInfo.entryRank}순번
                 </span>
               ) : (
-                <span className="rounded bg-emerald-500/25 px-1.5 py-0.5 text-xs font-bold text-emerald-200">
+                <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/25 px-1.5 py-0.5 text-xs font-bold text-emerald-200">
                   대기인원
                 </span>
               ))}
             {p.isGuest && (
-              <span className="rounded bg-amber-400/25 px-1 text-xs text-amber-300">
+              <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1 text-xs text-amber-300">
                 G
               </span>
             )}
@@ -3356,7 +3356,7 @@ function SessionMatchContent() {
                 if (isDraft && checkPessimisticLockBlocked(matchId)) return;
                 setSwapTarget({ matchId, isDraft, oldPlayerId: pid });
               }}
-              className="shrink-0 rounded bg-zinc-900/70 px-1.5 py-0.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+              className="shrink-0 whitespace-nowrap rounded bg-zinc-900/70 px-2 py-0.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
             >
               교체
             </button>
@@ -3389,9 +3389,9 @@ function SessionMatchContent() {
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#0d0f14] text-zinc-100">
-      {/* 상단 운영 헤더 */}
-      <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#0d0f14]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-3 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-6 sm:py-3.5">
+      {/* 상단 운영 헤더 (모바일 375px에서는 자연 스크롤로 화면 공간 확보, 태블릿 768px+ / 데스크톱에서는 sticky 고정) */}
+      <header className="border-b border-zinc-800/80 bg-[#0d0f14]/95 backdrop-blur-sm md:sticky md:top-0 md:z-20">
+        <div className="mx-auto flex max-w-[1600px] flex-col gap-2.5 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 sm:px-5 sm:py-3.5 lg:px-6 2xl:max-w-[1800px]">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
             <div className="flex items-center justify-between gap-2">
               <Link
@@ -3419,14 +3419,14 @@ function SessionMatchContent() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {/* 모임장·운영진 전용: 프로필(파트너/기피 설정) & 매칭 결정 로그(90일 보존) & 회원 참석 추가 & 게스트 등록 버튼 */}
             {isAdmin && (
               <>
                 <button
                   type="button"
                   onClick={() => setIsProfileModalOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-1.5 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25 sm:px-3"
                 >
                   👤 프로필 · 파트너/기피 설정
                 </button>
@@ -3434,7 +3434,7 @@ function SessionMatchContent() {
                 <button
                   type="button"
                   onClick={() => setIsDecisionLogModalOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-bold text-indigo-200 transition hover:bg-indigo-500/25"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1.5 text-xs font-bold text-indigo-200 transition hover:bg-indigo-500/25 sm:px-3"
                 >
                   📋 매칭 결정 로그 ({decisionLogs.length})
                 </button>
@@ -3442,7 +3442,7 @@ function SessionMatchContent() {
                 <button
                   type="button"
                   onClick={() => setIsAddMemberModalOpen(true)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-800/90 px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700"
+                  className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800/90 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700 sm:px-3"
                 >
                   + 회원 참석 추가
                 </button>
@@ -3450,7 +3450,7 @@ function SessionMatchContent() {
                 <button
                   type="button"
                   onClick={() => setIsGuestModalOpen(true)}
-                  className="rounded-lg bg-[#5a9cf8] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#488be8]"
+                  className="shrink-0 whitespace-nowrap rounded-lg bg-[#5a9cf8] px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[#488be8] sm:px-3"
                 >
                   + 게스트 등록
                 </button>
@@ -3461,7 +3461,7 @@ function SessionMatchContent() {
             <button
               type="button"
               onClick={handleOpenEndSessionModal}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/20 px-3 py-1.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500/30"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/45 bg-rose-500/20 px-2.5 py-1.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500/30 sm:px-3"
             >
               🏁 경기 운영 종료
             </button>
@@ -3477,13 +3477,13 @@ function SessionMatchContent() {
                   setDraftMatch(null);
                 }
               }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${isAdmin
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${isAdmin
                   ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
                   : "border-zinc-700 bg-zinc-800 text-zinc-400"
                 }`}
             >
               <span
-                className={`h-2 w-2 rounded-full ${isAdmin ? "bg-amber-400" : "bg-zinc-500"
+                className={`h-2 w-2 shrink-0 rounded-full ${isAdmin ? "bg-amber-400" : "bg-zinc-500"
                   }`}
               />
               {isAdmin ? "운영진 권한" : "일반회원 권한"}
@@ -3584,17 +3584,17 @@ function SessionMatchContent() {
         5. 휴식현황
         6. 퇴장현황
       */}
-      <main className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
+      <main className="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5 lg:px-6 lg:py-6 2xl:max-w-[1800px]">
+        <div className="grid grid-cols-1 gap-4 sm:gap-5 lg:grid-cols-12 lg:items-start">
           {/* =====================================================
               1. 정모 참석예정자 리스트 (+ 지정콕 확인 버튼 & 콕 제출 취소 원복 탭)
           ===================================================== */}
           <section
             aria-labelledby="arrived-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-4"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-5 xl:col-span-4"
           >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="min-w-0">
                 <h2
                   id="arrived-heading"
                   className="text-lg font-bold text-white"
@@ -3606,12 +3606,12 @@ function SessionMatchContent() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {/* 지정콕 확인 버튼 */}
                 <button
                   type="button"
                   onClick={() => setIsDesignatedCockModalOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/45 bg-amber-400/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-400/45 bg-amber-400/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25"
                 >
                   🏸 지정콕 확인
                 </button>
@@ -3622,7 +3622,7 @@ function SessionMatchContent() {
                     <button
                       type="button"
                       onClick={handleSubmitAllArrivedCock}
-                      className="rounded-lg bg-emerald-600/80 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-600"
+                      className="shrink-0 whitespace-nowrap rounded-lg bg-emerald-600/80 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-600"
                     >
                       전체 콕 제출
                     </button>
@@ -3674,7 +3674,7 @@ function SessionMatchContent() {
                           onClick={() =>
                             handleSubmitCockAndMoveToActive(player.id, 2)
                           }
-                          className="rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-bold text-zinc-950 transition hover:bg-emerald-400"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-bold text-zinc-950 transition hover:bg-emerald-400"
                         >
                           콕 제출 →
                         </button>
@@ -3698,7 +3698,7 @@ function SessionMatchContent() {
                       <button
                         type="button"
                         onClick={() => handleCancelCockSubmission(player.id)}
-                        className="rounded-md border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-xs font-bold text-rose-200 transition hover:bg-rose-500/35"
+                        className="shrink-0 whitespace-nowrap rounded-md border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-xs font-bold text-rose-200 transition hover:bg-rose-500/35"
                       >
                         제출 취소 ↩
                       </button>
@@ -3714,7 +3714,7 @@ function SessionMatchContent() {
           ===================================================== */}
           <section
             aria-labelledby="court-status-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-8"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-7 xl:col-span-8"
           >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -3835,7 +3835,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleFinishCourtMatch(currentMatch.id, "A")
                               }
-                              className="rounded-lg bg-sky-500/80 py-1.5 text-xs font-bold text-white transition hover:bg-sky-500"
+                              className="whitespace-nowrap rounded-lg bg-sky-500/80 py-1.5 text-xs font-bold text-white transition hover:bg-sky-500"
                             >
                               A팀 승
                             </button>
@@ -3844,7 +3844,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleFinishCourtMatch(currentMatch.id, "B")
                               }
-                              className="rounded-lg bg-pink-500/80 py-1.5 text-xs font-bold text-white transition hover:bg-pink-500"
+                              className="whitespace-nowrap rounded-lg bg-pink-500/80 py-1.5 text-xs font-bold text-white transition hover:bg-pink-500"
                             >
                               B팀 승
                             </button>
@@ -3853,7 +3853,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleFinishCourtMatch(currentMatch.id, null)
                               }
-                              className="rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
+                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
                             >
                               승패미입력
                             </button>
@@ -3862,7 +3862,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleUnassignCourtMatch(currentMatch.id)
                               }
-                              className="rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-amber-300 transition hover:bg-zinc-700"
+                              className="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 py-1 text-xs font-medium text-amber-300 transition hover:bg-zinc-700"
                             >
                               전원미배정
                             </button>
@@ -3956,11 +3956,11 @@ function SessionMatchContent() {
           ===================================================== */}
           <section
             aria-labelledby="waiting-queue-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-6"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-6"
           >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                   <h2
                     id="waiting-queue-heading"
                     className="text-lg font-bold text-white"
@@ -3968,7 +3968,7 @@ function SessionMatchContent() {
                     3. 대기현황 · 게임 투입 예정 ({waitingMatches.length}팀)
                   </h2>
                   {isReservationModeActive && (
-                    <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-300 ring-1 ring-amber-400/40">
+                    <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-300 ring-1 ring-amber-400/40">
                       📌 예약매칭 자동 활성화됨 (대기 3인 이하)
                     </span>
                   )}
@@ -3988,7 +3988,7 @@ function SessionMatchContent() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-1">
+              <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-zinc-900 p-1">
                 {(
                   [
                     ["ALL", "전체"],
@@ -4001,7 +4001,7 @@ function SessionMatchContent() {
                     key={key}
                     type="button"
                     onClick={() => setQueueFilter(key)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${queueFilter === key
+                    className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition ${queueFilter === key
                         ? "bg-[#5a9cf8] text-white"
                         : "text-zinc-400 hover:text-zinc-200"
                       }`}
@@ -4049,7 +4049,7 @@ function SessionMatchContent() {
 
                 return (
                   <div
-                    className={`mb-4 rounded-xl border-2 p-3.5 ${isReserved
+                    className={`mb-4 @container rounded-xl border-2 p-3 sm:p-3.5 ${isReserved
                         ? "border-amber-400 bg-amber-500/10"
                         : "border-[#5a9cf8] bg-[#5a9cf8]/10"
                       }`}
@@ -4135,7 +4135,7 @@ function SessionMatchContent() {
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
                       <div className="space-y-1">
                         <div className="text-xs font-semibold text-sky-300">
                           A팀 ({isMixed ? "보정평균" : "평균"} {liveAvgA})
@@ -4180,21 +4180,21 @@ function SessionMatchContent() {
                               );
                             }
                           }}
-                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+                          className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
                         >
                           제안 취소
                         </button>
                         <button
                           type="button"
                           onClick={handleRematchDraftByElo}
-                          className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-500/20 px-3.5 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-400/50 bg-amber-500/20 px-3.5 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35"
                         >
                           🔄 멤버 바꾸기
                         </button>
                         <button
                           type="button"
                           onClick={() => handleConfirmDraftToQueue(false)}
-                          className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${isReserved
+                          className={`shrink-0 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${isReserved
                               ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
                               : "bg-[#5a9cf8] text-white hover:bg-[#488be8]"
                             }`}
@@ -4266,7 +4266,7 @@ function SessionMatchContent() {
                   return (
                     <div
                       key={match.id}
-                      className={`rounded-xl border p-3.5 ${match.autoConfirmed
+                      className={`@container rounded-xl border p-3 sm:p-3.5 ${match.autoConfirmed
                           ? "border-emerald-400/60 bg-emerald-950/15"
                           : isReserved
                             ? "border-amber-500/50 bg-amber-950/15"
@@ -4325,7 +4325,7 @@ function SessionMatchContent() {
                               onClick={() =>
                                 handleRematchWaitingMatchByElo(match.id)
                               }
-                              className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35"
+                              className="shrink-0 whitespace-nowrap rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35"
                             >
                               {match.autoConfirmed
                                 ? "🔄 사후 재조정 (멤버 바꾸기)"
@@ -4334,14 +4334,14 @@ function SessionMatchContent() {
                             <button
                               type="button"
                               onClick={() => handleAssignMatchToCourt(match.id)}
-                              className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-zinc-950 transition hover:bg-emerald-400"
+                              className="shrink-0 whitespace-nowrap rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-zinc-950 transition hover:bg-emerald-400"
                             >
                               코트 투입
                             </button>
                             <button
                               type="button"
                               onClick={() => handleCancelWaitingMatch(match.id)}
-                              className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
+                              className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
                             >
                               {match.autoConfirmed
                                 ? "승인 취소·미배정"
@@ -4351,7 +4351,7 @@ function SessionMatchContent() {
                         )}
                       </div>
 
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
                         <div className="space-y-1">
                           <div className="text-xs font-semibold text-sky-300">
                             A팀 ({isMixed ? "보정평균" : "평균"} {liveAvgA})
@@ -4393,10 +4393,10 @@ function SessionMatchContent() {
           ===================================================== */}
           <section
             aria-labelledby="active-players-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-6"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-6"
           >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="min-w-0">
                 <h2
                   id="active-players-heading"
                   className="text-lg font-bold text-white"
@@ -4411,12 +4411,12 @@ function SessionMatchContent() {
               </div>
 
               {isAdmin && (
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {manualSelectedCount === 4 && (
                     <button
                       type="button"
                       onClick={handleCreateManualMatch}
-                      className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-zinc-950 transition hover:bg-amber-400"
+                      className="shrink-0 whitespace-nowrap rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-zinc-950 transition hover:bg-amber-400"
                     >
                       선택 4인 매칭 등록
                     </button>
@@ -4425,7 +4425,7 @@ function SessionMatchContent() {
                   <button
                     type="button"
                     onClick={handleAutoMatch}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold shadow-sm transition ${isReservationModeActive
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-bold shadow-sm transition ${isReservationModeActive
                         ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
                         : "bg-[#5a9cf8] text-white hover:bg-[#488be8]"
                       }`}
@@ -4501,25 +4501,25 @@ function SessionMatchContent() {
 
             {/* 수동매칭 A팀 vs B팀 실시간 팀 구성 미니 프리뷰 */}
             {isAdmin && (manualSelectedCount > 0 || targetManualSlot !== null) && (
-              <div className="mb-3 rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3">
+              <div className="mb-3 @container rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="font-bold text-zinc-100">
                       수동매칭 팀 편성 ({manualSelectedCount}/4)
                     </span>
                     {manualSlotPreview.matchType && (
-                      <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold text-sky-300">
+                      <span className="shrink-0 whitespace-nowrap rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold text-sky-300">
                         {MATCH_TYPE_LABEL[manualSlotPreview.matchType]}
                       </span>
                     )}
                     {manualSlotPreview.eloDiff !== null && (
-                      <span className="text-[11px] font-semibold text-zinc-300">
+                      <span className="whitespace-nowrap text-[11px] font-semibold text-zinc-300">
                         {manualSlotPreview.isMixed ? "보정 " : ""}팀 편차{" "}
                         {manualSlotPreview.eloDiff}점
                       </span>
                     )}
                     {manualSlotPreview.hasAvoidConflict && (
-                      <span className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
+                      <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/25 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
                         ⚠️ 기피 충돌
                       </span>
                     )}
@@ -4530,7 +4530,7 @@ function SessionMatchContent() {
                       <button
                         type="button"
                         onClick={handleSwapManualTeams}
-                        className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-zinc-700"
+                        className="shrink-0 whitespace-nowrap rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-zinc-700"
                         title="A팀과 B팀의 멤버를 맞바꿉니다"
                       >
                         A↔B 교대
@@ -4539,14 +4539,14 @@ function SessionMatchContent() {
                     <button
                       type="button"
                       onClick={handleClearManualSlots}
-                      className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-300 transition hover:bg-zinc-700"
+                      className="shrink-0 whitespace-nowrap rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-semibold text-zinc-300 transition hover:bg-zinc-700"
                     >
                       초기화
                     </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
                   {(
                     [
                       {
@@ -4745,7 +4745,7 @@ function SessionMatchContent() {
                             onClick={() =>
                               handleCancelCockSubmission(player.id)
                             }
-                            className="rounded-md border border-zinc-700 bg-zinc-800/90 px-2 py-1 text-xs font-semibold text-zinc-300 transition hover:border-zinc-500 hover:bg-zinc-700 hover:text-white"
+                            className="shrink-0 whitespace-nowrap rounded-md border border-zinc-700 bg-zinc-800/90 px-2 py-1 text-xs font-semibold text-zinc-300 transition hover:border-zinc-500 hover:bg-zinc-700 hover:text-white"
                             title="콕 제출을 취소하고 정모 참석예정자 리스트로 되돌립니다"
                           >
                             제출취소
@@ -4756,7 +4756,7 @@ function SessionMatchContent() {
                           onClick={() =>
                             handleMovePlayerStatus(player.id, "RESTING")
                           }
-                          className="rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/35"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/35"
                         >
                           휴식
                         </button>
@@ -4765,7 +4765,7 @@ function SessionMatchContent() {
                           onClick={() =>
                             handleMovePlayerStatus(player.id, "LEFT")
                           }
-                          className="rounded-md bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/35"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/35"
                         >
                           퇴장
                         </button>
@@ -4783,7 +4783,7 @@ function SessionMatchContent() {
           ===================================================== */}
           <section
             aria-labelledby="resting-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-6"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-6"
           >
             <div className="mb-3 flex items-center justify-between">
               <div>
@@ -4817,7 +4817,7 @@ function SessionMatchContent() {
                           onClick={() =>
                             handleMovePlayerStatus(player.id, "WAITING")
                           }
-                          className="rounded-md bg-sky-500/25 px-2 py-1 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/40"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-sky-500/25 px-2 py-1 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/40"
                         >
                           선수복귀
                         </button>
@@ -4826,7 +4826,7 @@ function SessionMatchContent() {
                           onClick={() =>
                             handleMovePlayerStatus(player.id, "LEFT")
                           }
-                          className="rounded-md bg-rose-500/20 px-2 py-1 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/35"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-rose-500/20 px-2 py-1 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/35"
                         >
                           퇴장
                         </button>
@@ -4843,7 +4843,7 @@ function SessionMatchContent() {
           ===================================================== */}
           <section
             aria-labelledby="left-heading"
-            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-4 lg:col-span-6"
+            className="rounded-2xl border border-zinc-800/90 bg-[#151821] p-3.5 sm:p-4 lg:col-span-6"
           >
             <div className="mb-3 flex items-center justify-between">
               <div>
@@ -4876,7 +4876,7 @@ function SessionMatchContent() {
                         onClick={() =>
                           handleMovePlayerStatus(player.id, "WAITING")
                         }
-                        className="rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
+                        className="shrink-0 whitespace-nowrap rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
                       >
                         복귀
                       </button>
@@ -4991,6 +4991,7 @@ function SessionMatchContent() {
         isOpen={swapTarget !== null}
         onClose={() => setSwapTarget(null)}
         title="대기 인원(또는 코트 선투입 인원)으로 멤버 교체"
+        size="2xl"
       >
         <div className="space-y-3 text-sm">
           {swapModalEvaluation?.oldPlayer ? (
@@ -5018,7 +5019,7 @@ function SessionMatchContent() {
               교체 가능한 후보 선수가 없습니다.
             </div>
           ) : (
-            <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+            <div className="max-h-[52dvh] space-y-2 overflow-y-auto pr-1 sm:max-h-[58dvh]">
               {swapModalEvaluation.candidates.map((entry, idx) => {
                 const {
                   candidate,
@@ -5041,41 +5042,42 @@ function SessionMatchContent() {
                     key={candidate.id}
                     player={candidate}
                     compact
+                    stackActions
                     actions={
                       <div className="flex flex-wrap items-center justify-end gap-1.5">
                         {idx === 0 && isBalancedGender && (
-                          <span className="rounded bg-amber-400/25 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-200">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-amber-400/25 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-200">
                             최적
                           </span>
                         )}
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${diffBadgeClass}`}
+                          className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-bold ${diffBadgeClass}`}
                         >
                           {isMixed ? "보정 " : ""}팀 편차 {projectedTeamDiff}점
                         </span>
                         {isPreferredPartner && (
-                          <span className="rounded bg-indigo-500/25 px-1.5 py-0.5 text-[11px] font-bold text-indigo-200">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/25 px-1.5 py-0.5 text-[11px] font-bold text-indigo-200">
                             🤝 파트너
                           </span>
                         )}
                         {!isBalancedGender && (
-                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-bold text-rose-300">
                             성별 3:1
                           </span>
                         )}
                         {courtInfo ? (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-bold text-amber-300">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-bold text-amber-300">
                             {courtInfo.courtNumber}번코트·{courtInfo.entryRank}순번
                           </span>
                         ) : (
-                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
                             선수현황 대기
                           </span>
                         )}
                         <button
                           type="button"
                           onClick={() => handleReplaceMember(candidate.id)}
-                          className="rounded-md bg-[#5a9cf8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#488be8]"
+                          className="shrink-0 whitespace-nowrap rounded-md bg-[#5a9cf8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#488be8]"
                         >
                           이 선수로 교체
                         </button>
@@ -5116,7 +5118,7 @@ function SessionMatchContent() {
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <div>
               <label
                 htmlFor="guest-gender-select"
@@ -5857,18 +5859,18 @@ function SessionMatchContent() {
               경기 결과를 확인한 후 계속 운영하거나 정모 운영을 종료하고 홈으로
               이동할 수 있습니다.
             </p>
-            <div className="flex items-center gap-2">
+            <div className="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
               <button
                 type="button"
                 onClick={() => setIsEndSessionModalOpen(false)}
-                className="rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700"
+                className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700"
               >
                 계속 운영하기 (닫기)
               </button>
               <button
                 type="button"
                 onClick={() => void handleFinalizeAndGoHome()}
-                className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-500"
+                className="shrink-0 whitespace-nowrap rounded-lg bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-500"
               >
                 🏠 경기 운영 최종 종료 (홈으로)
               </button>

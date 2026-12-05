@@ -6,13 +6,14 @@ interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
   title: string;
-  size?: "md" | "lg" | "2xl" | "4xl";
+  size?: "md" | "lg" | "xl" | "2xl" | "4xl";
   children: React.ReactNode;
 }
 
 const MODAL_SIZE_CLASS: Record<NonNullable<ModalProps["size"]>, string> = {
   md: "max-w-md",
   lg: "max-w-lg",
+  xl: "max-w-xl",
   "2xl": "max-w-2xl",
   "4xl": "max-w-4xl",
 };
@@ -84,10 +85,10 @@ const ModalComponent: React.FC<ModalProps> = ({
       ref={dialogRef}
       {...({ closedby: "any" } as React.DialogHTMLAttributes<HTMLDialogElement>)}
       aria-labelledby={titleId}
-      className={`m-auto max-h-[90dvh] w-[calc(100%-1.5rem)] ${MODAL_SIZE_CLASS[size]} overflow-x-hidden overflow-y-auto rounded-2xl border border-zinc-800 bg-[#161922] p-0 text-zinc-100 shadow-2xl`}
+      className={`m-auto max-h-[90dvh] w-[calc(100%-1rem)] sm:w-[calc(100%-2rem)] ${MODAL_SIZE_CLASS[size]} overflow-x-hidden overflow-y-auto rounded-2xl border border-zinc-800 bg-[#161922] p-0 text-zinc-100 shadow-2xl`}
     >
-      <div className="p-4 sm:p-6">
-        <div className="mb-4 flex items-start justify-between gap-2 sm:mb-5">
+      <div className="p-3.5 sm:p-5 lg:p-6">
+        <div className="mb-3.5 flex items-start justify-between gap-2 sm:mb-5">
           <h2 id={titleId} className="min-w-0 break-words text-base font-bold tracking-tight text-white sm:text-lg">
             {title}
           </h2>
@@ -95,7 +96,7 @@ const ModalComponent: React.FC<ModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="모달 닫기"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
           >
             ✕
           </button>

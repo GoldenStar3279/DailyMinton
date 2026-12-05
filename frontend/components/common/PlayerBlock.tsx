@@ -10,6 +10,7 @@ interface PlayerBlockProps {
   selected?: boolean;
   selectionTeam?: "A" | "B";
   selectionSlotLabel?: string;
+  provisionalTag?: string;
   onClick?: () => void;
   actions?: React.ReactNode;
 }
@@ -28,6 +29,7 @@ const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
   selected = false,
   selectionTeam,
   selectionSlotLabel,
+  provisionalTag,
   onClick,
   actions,
 }) => {
@@ -84,7 +86,7 @@ const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
             )}
 
             <span
-              className={`min-w-0 truncate font-bold text-white ${
+              className={`min-w-0 max-w-full truncate font-bold text-white ${
                 compact ? "text-sm sm:text-base" : "text-base sm:text-lg"
               }`}
             >
@@ -92,7 +94,7 @@ const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
             </span>
 
             {player.nickname !== player.name && !compact && (
-              <span className="min-w-0 truncate text-xs text-zinc-300 sm:text-sm">
+              <span className="min-w-0 max-w-full truncate text-xs text-zinc-300 sm:text-sm">
                 ({player.nickname})
               </span>
             )}
@@ -112,6 +114,12 @@ const PlayerBlockComponent: React.FC<PlayerBlockProps> = ({
             >
               {player.grade}조
             </span>
+
+            {provisionalTag && (
+              <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-bold text-amber-200 ring-1 ring-amber-400/40">
+                {provisionalTag}
+              </span>
+            )}
 
             {!compact && (
               <span className="shrink-0 whitespace-nowrap text-xs font-medium text-zinc-300 sm:text-sm">

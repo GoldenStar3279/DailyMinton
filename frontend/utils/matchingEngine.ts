@@ -577,7 +577,15 @@ function buildMatchGameFromTeams(
   waitingPool: SessionPlayer[] = [],
   hardBlockMaxGap = 2,
   isRelaxedReservation = false,
-  decisionLog?: MatchDecisionLogEntry
+  decisionLog?: MatchDecisionLogEntry,
+  extraMeta?: Pick<
+    MatchGame,
+    | "sourceCourtNumber"
+    | "sourceCourtRank"
+    | "mixBreakdownLabel"
+    | "isCoPlayerHardBlockRelaxed"
+    | "replacementReason"
+  >
 ): MatchGame {
   const allFour = [...teamAPlayers, ...teamBPlayers];
   const matchType = detectMatchType(allFour);
@@ -668,6 +676,7 @@ function buildMatchGameFromTeams(
     isAutoConfirmEligible: autoConfirmCheck.eligible,
     autoConfirmExcludeReason: autoConfirmCheck.excludeReason,
     decisionLog: decisionLog ? { ...decisionLog, matchId } : undefined,
+    ...extraMeta,
   };
 }
 
@@ -782,6 +791,77 @@ function sampleTopTenPercentWithDecisionLog(
   return { chosen, decisionLog };
 }
 
+function sortPlayersByWaitPriority(players: SessionPlayer[]): SessionPlayer[] {
+  // 1순위: 연속 2게임 이상 후순위 -> 2순위: 누적 경기 수 오름차순 -> 3순위: 대기 시작 시각 오름차순
+  return [...players].sort((a, b) => {
+    const aConsecutivePenalty = a.consecutiveGameCount >= 2 ? 1 : 0;
+    const bConsecutivePenalty = b.consecutiveGameCount >= 2 ? 1 : 0;
+    if (aConsecutivePenalty !== bConsecutivePenalty) {
+      return aConsecutivePenalty - bConsecutivePenalty;
+    }
+    if (a.totalGameCount !== b.totalGameCount) {
+      return a.totalGameCount - b.totalGameCount;
+    }
+    return a.lastWaitStartedAt - b.lastWaitStartedAt;
+  });
+}
+
+function selectGenderAwarePool(
+  sortedByWait: SessionPlayer[],
+  preferredType: MatchType | "ALL",
+  maxPoolSize: number
+): SessionPlayer[] {
+  if (preferredType === "MEN_DOUBLE") {
+    const males = sortedByWait.filter((p) => p.gender === "MALE");
+    return males.length >= 4
+      ? males.slice(0, maxPoolSize)
+      : sortedByWait.slice(0, maxPoolSize);
+  }
+  if (preferredType === "WOMEN_DOUBLE") {
+    const females = sortedByWait.filter((p) => p.gender === "FEMALE");
+    return females.length >= 4
+      ? females.slice(0, maxPoolSize)
+      : sortedByWait.slice(0, maxPoolSize);
+  }
+  if (preferredType === "MIXED_DOUBLE") {
+    const males = sortedByWait.filter((p) => p.gender === "MALE");
+    const females = sortedByWait.filter((p) => p.gender === "FEMALE");
+    const half = Math.max(2, Math.floor(maxPoolSize / 2));
+    if (males.length >= 2 && females.length >= 2) {
+      return [...males.slice(0, half), ...females.slice(0, half)];
+    }
+    return sortedByWait.slice(0, maxPoolSize);
+  }
+  return sortedByWait.slice(0, maxPoolSize);
+}
+
+function countGroupPairs(
+  group: SessionPlayer[],
+  detectedType: MatchType,
+  preferencesMap?: Record<number, MemberPreferenceDto>
+): { avoidConflicts: number; partnerMatches: number } {
+  let avoidConflicts = 0;
+  let partnerMatches = 0;
+  for (let a = 0; a < group.length; a++) {
+    for (let b = a + 1; b < group.length; b++) {
+      if (hasAvoidConflict(group[a], group[b], preferencesMap)) {
+        avoidConflicts++;
+      }
+      if (
+        isPreferredPartnerPair(
+          group[a],
+          group[b],
+          preferencesMap,
+          detectedType
+        )
+      ) {
+        partnerMatches++;
+      }
+    }
+  }
+  return { avoidConflicts, partnerMatches };
+}
+
 /**
  * 공통 2단계 매칭 후보 생성기 ('⚡ 자동매칭'과 '🔄 멤버 바꾸기' 두 버튼 모두 동일하게 사용)
  * - [1단계] 우선 매칭 알고리즘 (단계적 확장 구조: 200점 -> 250점 -> 300점 -> 350점):
@@ -794,7 +874,7 @@ function sampleTopTenPercentWithDecisionLog(
  *   - 최근 동반자 소프트 페널티: gap=3/4/5일 때 각각 +400점/+300점/+200점
  *   - A팀 vs B팀 평균 ELO 편차(teamDiff): 1점당 1점
  *   - 4인 개인 간 ELO 편차(groupSpread): 1점당 1점
- *   - 대기순·적은 경기 수 우선순위(waitPriorityCost): 대기 순번 1칸당 10점
+ *   - 대기순·적은 경기 수 우선순위(waitPriorityCost): 대기 순번 1칸당 25점
  * - [2단계] 팀 밸런스 강제 매칭 폴백 (A팀[최강+최약] vs B팀[중간+중간]):
  *   1단계가 모든 확장 단계(200~350점)에서도 후보를 찾지 못했을 때 작동
  */
@@ -818,39 +898,8 @@ function collectRankedMatchCandidates(
     thresholds
   );
 
-  // 1. 선수현황 후보 풀 정렬 우선순위:
-  // (1순위) 연속 2게임 이상 후순위 -> (2순위) 누적 경기 수 오름차순 -> (3순위) 대기 시작 시각 오름차순
-  const sortedByWait = [...availablePlayers].sort((a, b) => {
-    const aConsecutivePenalty = a.consecutiveGameCount >= 2 ? 1 : 0;
-    const bConsecutivePenalty = b.consecutiveGameCount >= 2 ? 1 : 0;
-    if (aConsecutivePenalty !== bConsecutivePenalty) {
-      return aConsecutivePenalty - bConsecutivePenalty;
-    }
-    if (a.totalGameCount !== b.totalGameCount) {
-      return a.totalGameCount - b.totalGameCount;
-    }
-    return a.lastWaitStartedAt - b.lastWaitStartedAt;
-  });
-
-  let pool: SessionPlayer[] = [];
-  if (preferredType === "MEN_DOUBLE") {
-    const males = sortedByWait.filter((p) => p.gender === "MALE");
-    pool = males.length >= 4 ? males.slice(0, 16) : sortedByWait.slice(0, 16);
-  } else if (preferredType === "WOMEN_DOUBLE") {
-    const females = sortedByWait.filter((p) => p.gender === "FEMALE");
-    pool =
-      females.length >= 4 ? females.slice(0, 16) : sortedByWait.slice(0, 16);
-  } else if (preferredType === "MIXED_DOUBLE") {
-    const males = sortedByWait.filter((p) => p.gender === "MALE");
-    const females = sortedByWait.filter((p) => p.gender === "FEMALE");
-    if (males.length >= 2 && females.length >= 2) {
-      pool = [...males.slice(0, 8), ...females.slice(0, 8)];
-    } else {
-      pool = sortedByWait.slice(0, 16);
-    }
-  } else {
-    pool = sortedByWait.slice(0, 16);
-  }
+  const sortedByWait = sortPlayersByWaitPriority(availablePlayers);
+  const pool = selectGenderAwarePool(sortedByWait, preferredType, 16);
 
   interface RawEvaluatedQuartet {
     teamA: [SessionPlayer, SessionPlayer];
@@ -879,25 +928,11 @@ function collectRankedMatchCandidates(
             (preferredType === "ALL" || detectedType === preferredType) &&
             isBalancedGender;
 
-          let avoidConflicts = 0;
-          let partnerMatches = 0;
-          for (let a = 0; a < 4; a++) {
-            for (let b = a + 1; b < 4; b++) {
-              if (hasAvoidConflict(group[a], group[b], preferencesMap)) {
-                avoidConflicts++;
-              }
-              if (
-                isPreferredPartnerPair(
-                  group[a],
-                  group[b],
-                  preferencesMap,
-                  detectedType
-                )
-              ) {
-                partnerMatches++;
-              }
-            }
-          }
+          const { avoidConflicts, partnerMatches } = countGroupPairs(
+            group,
+            detectedType,
+            preferencesMap
+          );
 
           // 기피 인원이 포함된 조합은 1단계와 2단계 모두 대기현황에 절대 잡히지 않도록 하드 제외
           if (avoidConflicts > 0) {
@@ -1228,122 +1263,177 @@ export function rematchByEloRanking(
   );
 }
 
+export interface ConditionalMixPlanOptions {
+  courtNumber?: number;
+  courtRank?: number;
+  preferredType?: MatchType | "ALL";
+  preferencesMap?: Record<number, MemberPreferenceDto>;
+  stepIndex?: number;
+  existingId?: string;
+  matchHistory?: ConfirmedMatchHistoryEntry[];
+  activeEligiblePoolSize?: number;
+  thresholds?: HardBlockPoolThresholds;
+  preferMix?: boolean;
+  lockedKeepPlayers?: SessionPlayer[];
+  replacementReason?: string;
+  endedCourtSourceIds?: Set<number>;
+}
+
+export interface EndedCourtReplanResult {
+  match: MatchGame | null;
+  status: "KEPT" | "PARTIAL_REPLACED" | "REPLANNED" | "INSUFFICIENT_PLAYERS";
+  reason?: string;
+}
+
+function enumerateCombinations(
+  items: SessionPlayer[],
+  pickCount: number
+): SessionPlayer[][] {
+  const result: SessionPlayer[][] = [];
+  if (pickCount === 0) return [[]];
+  if (items.length < pickCount) return result;
+
+  const backtrack = (start: number, current: SessionPlayer[]) => {
+    if (current.length === pickCount) {
+      result.push([...current]);
+      return;
+    }
+    const needed = pickCount - current.length;
+    for (let i = start; i <= items.length - needed; i++) {
+      current.push(items[i]);
+      backtrack(i + 1, current);
+      current.pop();
+    }
+  };
+
+  backtrack(0, []);
+  return result;
+}
+
 /**
- * [명세 5번] 예약매칭 생성기 (선수현황 대기 인원이 1~3명이고 코트에 진행 중인 경기가 있을 때 작동)
- * - 선수현황 대기 인원(1~3명) 전원 100% 필수 투입(fixedWaiting) + 부족한 (4 - 대기인원수)명만 코트현황에서 충원
- * - 코트 충원 1~7순위:
- *   1순위: 기피 인원 회피 (avoidConflicts === 0, 어떤 완화 단계에서도 절대 깨지지 않는 최후의 안전선)
- *   2순위: 성별 조합 유효성 (남4·여4·남2+여2 정상 성립 우선, 3:1 성별 불균형 배제)
- *   3순위: 최근 동반자 회피 (동적 완화 규칙 포함 gap <= 2 하드 블록 제외, 3 <= gap <= 5일 때 400/300/200점 소프트 페널티)
- *   4순위: 동급 밸런스(groupSpread: 200 -> 250 -> 300 -> 350점 단계적 확장 적용) 및 희망 파트너 가점(-1,500점)
- *   5순위: 코트 먼저 투입된 순번 (투입 순번 차이 1단계당 10점씩 부과하되 최대 50점 상한 Cap)
- *   6순위: 누적 경기 수 적은 순 및 연속 2게임 미만 우선
- *   7순위: A팀(최강+최약) vs B팀(중간+중간) 팀 평균 ELO 편차(teamDiff) 최소화
- * - 유효 조합이 하나도 나오지 않을 때의 3단계 조건 완화:
- *   1) 4순위(groupSpread)를 200->250->300->350점까지 단계적으로 완화하며 재탐색
- *   2) 그래도 없으면 3순위(최근 동반자 회피)의 하드 블록을 소프트 페널티로 격하시켜 재탐색
- *   3) 그래도 없으면 1순위(기피 인원 회피)와 2순위(성별 조합 유효성)만 최소 안전장치로 유지한 채 예약매칭을 강제 생성하고,
- *      카드에 "조건을 완화하여 생성된 예약매칭입니다" 경고 배지(isRelaxedReservation: true) 표시
+ * 코트 투입 순서 기반 조건부 혼합 예약매칭 생성기 (안 1 권장 우선순위 적용)
+ * - fixedWaiting 전원 고정을 해제하여 대기자 0명·1~3명·4명+ 모든 상황을 통합 지원
+ * - 우선순위:
+ *   1) 절대 조건: 기피 인원 0건 (어떤 완화에서도 유지), 유효 참여 가능 인원만 허용
+ *   2) 정상 혼합 후보: 대기 선수 + 대상 코트 선수 혼합 ∧ 종목/성별 정상 ∧ 동적 최근 동반자 하드블록 0건
+ *   3) 안 1 완화 혼합 후보: 정상 혼합이 없으면 최근 동반자 하드블록만 소프트 페널티로 격하한 혼합 후보 채택
+ *   4) 비혼합 후보: 혼합이 불가한 경우에만 대기자 4인 또는 동일 코트 4인 조합 평가
+ *   5) 최후 완화 폴백: 위 단계 모두 0건일 때만 완화 경고 배지(isRelaxedReservation)와 함께 생성
  */
-export function generateReservationMatchDraft(
+export function generateConditionalCourtMixPlan(
   waitingPlayers: SessionPlayer[],
-  courtOrderedPlayers: SessionPlayer[],
-  preferredType: MatchType | "ALL" = "ALL",
-  preferencesMap?: Record<number, MemberPreferenceDto>,
-  stepIndex = 0,
-  existingId?: string,
-  matchHistory: ConfirmedMatchHistoryEntry[] = [],
-  activeEligiblePoolSize?: number,
-  thresholds: HardBlockPoolThresholds = DEFAULT_HARD_BLOCK_THRESHOLDS
+  courtPlayers: SessionPlayer[],
+  options: ConditionalMixPlanOptions = {}
 ): MatchGame | null {
-  const fixedWaiting = waitingPlayers.slice(0, 4);
-  const fixedIds = new Set(fixedWaiting.map((p) => p.id));
-  const neededFromCourt = 4 - fixedWaiting.length;
+  const {
+    courtNumber,
+    courtRank,
+    preferredType = "ALL",
+    preferencesMap,
+    stepIndex = 0,
+    existingId,
+    matchHistory = [],
+    activeEligiblePoolSize,
+    thresholds = DEFAULT_HARD_BLOCK_THRESHOLDS,
+    preferMix = true,
+    lockedKeepPlayers = [],
+    replacementReason,
+    endedCourtSourceIds,
+  } = options;
 
-  const courtPool = courtOrderedPlayers.filter((p) => !fixedIds.has(p.id));
-
-  if (fixedWaiting.length + courtPool.length < 4) {
+  if (lockedKeepPlayers.length > 0 && hasAnyAvoidInGroup(lockedKeepPlayers, preferencesMap)) {
     return null;
   }
 
-  // 대기 인원 자체에 이미 기피 충돌이 있으면 매칭 불가
-  if (hasAnyAvoidInGroup(fixedWaiting, preferencesMap)) {
+  const lockedIds = new Set(lockedKeepPlayers.map((p) => p.id));
+  const sortedWaiting = sortPlayersByWaitPriority(waitingPlayers);
+  const waitRankMap = new Map<number, number>();
+  sortedWaiting.forEach((p, idx) => waitRankMap.set(p.id, idx));
+
+  const courtIds =
+    endedCourtSourceIds && endedCourtSourceIds.size > 0
+      ? endedCourtSourceIds
+      : new Set(courtPlayers.map((p) => p.id));
+  const waitingOnlyIds = new Set(
+    sortedWaiting.filter((p) => !courtIds.has(p.id)).map((p) => p.id)
+  );
+
+  // 후보 풀 구성: 대상 코트 선수(최대 4명)를 누락 없이 포함 + 정렬된 대기 선수(최대 14명)
+  const remainingSpots = 4 - lockedKeepPlayers.length;
+  if (remainingSpots < 0) return null;
+
+  const dedupPool: SessionPlayer[] = [];
+  const seenPoolIds = new Set<number>(lockedIds);
+  const pushPool = (p: SessionPlayer) => {
+    if (seenPoolIds.has(p.id)) return;
+    seenPoolIds.add(p.id);
+    dedupPool.push(p);
+  };
+
+  courtPlayers.forEach(pushPool);
+  const cappedWaiting = selectGenderAwarePool(sortedWaiting, preferredType, 14);
+  cappedWaiting.forEach(pushPool);
+
+  if (dedupPool.length < remainingSpots) {
+    sortedWaiting.forEach(pushPool);
+  }
+
+  if (dedupPool.length < remainingSpots) {
     return null;
   }
 
   const effectivePoolSize =
-    activeEligiblePoolSize ?? waitingPlayers.length + courtPool.length;
+    activeEligiblePoolSize ?? waitingPlayers.length + courtPlayers.length;
   const appliedHardBlockGap = resolveDynamicHardBlockGap(
     effectivePoolSize,
     thresholds
   );
 
-  if (neededFromCourt <= 0) {
-    const { teamA, teamB } = splitFourIntoHighLowBalancedTeams(
-      fixedWaiting,
-      preferencesMap,
-      matchHistory
-    );
-    return buildMatchGameFromTeams(
-      teamA,
-      teamB,
-      "📌 예약매칭",
-      preferencesMap,
-      existingId,
-      true,
-      matchHistory,
-      undefined,
-      waitingPlayers,
-      appliedHardBlockGap,
-      false
-    );
-  }
+  const rawQuartets =
+    remainingSpots === 0
+      ? [lockedKeepPlayers]
+      : enumerateCombinations(dedupPool, remainingSpots).map((rest) => [
+          ...lockedKeepPlayers,
+          ...rest,
+        ]);
 
-  const limitedCourtPool = courtPool.slice(0, 16);
-
-  interface RawReservationCandidate {
+  interface RawPlanCandidate {
     teamA: [SessionPlayer, SessionPlayer];
     teamB: [SessionPlayer, SessionPlayer];
     groupSig: string;
-    isValidGenderCombo: boolean;
+    detectedType: MatchType;
+    isBalancedGender: boolean;
     matchesTypeFilter: boolean;
+    isMixedFromBothGroups: boolean;
+    waitingCount: number;
+    courtCount: number;
     coPlayerEval: CoPlayerEvaluationResult;
     groupSpread: number;
     partnerMatches: number;
-    courtRankCost: number; // 투입 순번 차이 1단계당 10점, 최대 50점 상한
+    waitPriorityCost: number;
     gameCountCost: number;
+    courtRankCost: number;
     teamDiff: number;
   }
 
-  const rawList: RawReservationCandidate[] = [];
+  const evaluatedRaw: RawPlanCandidate[] = [];
 
-  const collectGroup = (group: SessionPlayer[], courtRankDiffSteps: number) => {
-    // 1순위: 기피 인원 회피 (절대 깨지지 않는 최후의 안전선)
-    if (hasAnyAvoidInGroup(group, preferencesMap)) {
-      return;
-    }
+  for (const group of rawQuartets) {
+    if (group.length !== 4) continue;
+    if (new Set(group.map((p) => p.id)).size !== 4) continue;
+    if (hasAnyAvoidInGroup(group, preferencesMap)) continue;
 
     const detectedType = detectMatchType(group);
-    const isValidGenderCombo = isBalancedGenderQuartet(group);
+    const isBalancedGender = isBalancedGenderQuartet(group);
     const matchesTypeFilter =
       (preferredType === "ALL" || detectedType === preferredType) &&
-      isValidGenderCombo;
+      isBalancedGender;
 
-    let partnerMatches = 0;
-    for (let a = 0; a < 4; a++) {
-      for (let b = a + 1; b < 4; b++) {
-        if (
-          isPreferredPartnerPair(
-            group[a],
-            group[b],
-            preferencesMap,
-            detectedType
-          )
-        ) {
-          partnerMatches++;
-        }
-      }
-    }
+    const { partnerMatches } = countGroupPairs(
+      group,
+      detectedType,
+      preferencesMap
+    );
 
     const { teamA, teamB, teamDiff } = splitFourIntoHighLowBalancedTeams(
       group,
@@ -1364,258 +1454,214 @@ export function generateReservationMatchDraft(
       appliedHardBlockGap
     );
 
-    // 5순위 코트 투입 순번 비용: 투입 순번 차이 1단계당 10점씩 부과하되 최대 50점에서 상한(Cap) 적용
-    const courtRankCost = Math.min(50, courtRankDiffSteps * 10);
+    const courtCount = group.filter((p) => courtIds.has(p.id)).length;
+    const waitingCount = group.length - courtCount;
+    const isMixedFromBothGroups =
+      waitingOnlyIds.size > 0 &&
+      courtIds.size > 0 &&
+      waitingCount >= 1 &&
+      courtCount >= 1;
 
-    // 6순위 누적 경기 수 적은 순 및 연속 2게임 미만 우선
+    // 장기 대기자 보호 및 경기 수·대기순 공정성 반영
+    const waitingBias =
+      waitingOnlyIds.size > 0 && courtIds.size > 0 ? courtCount * 40 : 0;
+    const waitPriorityCost =
+      group.reduce((acc, p) => {
+        const wRank = waitRankMap.get(p.id);
+        return acc + (wRank !== undefined ? wRank * 25 : 0);
+      }, 0) + waitingBias;
+
     const gameCountCost = group.reduce(
       (acc, cur) =>
         acc +
-        cur.totalGameCount * 15 +
-        (cur.consecutiveGameCount >= 2 ? 80 : 0),
+        cur.totalGameCount * 20 +
+        (cur.consecutiveGameCount >= 2 ? 100 : 0),
       0
     );
+
+    const courtRankCost = courtRank
+      ? Math.min(50, Math.max(0, courtRank - 1) * 10)
+      : 0;
 
     const groupSig = group
       .map((p) => p.id)
       .sort((a, b) => a - b)
       .join(",");
 
-    rawList.push({
+    evaluatedRaw.push({
       teamA,
       teamB,
       groupSig,
-      isValidGenderCombo,
+      detectedType,
+      isBalancedGender,
       matchesTypeFilter,
+      isMixedFromBothGroups,
+      waitingCount,
+      courtCount,
       coPlayerEval,
       groupSpread,
       partnerMatches,
-      courtRankCost,
+      waitPriorityCost,
       gameCountCost,
+      courtRankCost,
       teamDiff,
     });
-  };
-
-  if (neededFromCourt === 1) {
-    for (let i = 0; i < limitedCourtPool.length; i++) {
-      collectGroup([...fixedWaiting, limitedCourtPool[i]], Math.floor(i / 4));
-    }
-  } else if (neededFromCourt === 2) {
-    for (let i = 0; i < limitedCourtPool.length; i++) {
-      for (let j = i + 1; j < limitedCourtPool.length; j++) {
-        collectGroup(
-          [...fixedWaiting, limitedCourtPool[i], limitedCourtPool[j]],
-          Math.floor(i / 4) + Math.floor(j / 4)
-        );
-      }
-    }
-  } else if (neededFromCourt === 3) {
-    for (let i = 0; i < limitedCourtPool.length; i++) {
-      for (let j = i + 1; j < limitedCourtPool.length; j++) {
-        for (let k = j + 1; k < limitedCourtPool.length; k++) {
-          collectGroup(
-            [
-              ...fixedWaiting,
-              limitedCourtPool[i],
-              limitedCourtPool[j],
-              limitedCourtPool[k],
-            ],
-            Math.floor(i / 4) + Math.floor(j / 4) + Math.floor(k / 4)
-          );
-        }
-      }
-    }
-  } else {
-    for (let i = 0; i < limitedCourtPool.length; i++) {
-      for (let j = i + 1; j < limitedCourtPool.length; j++) {
-        for (let k = j + 1; k < limitedCourtPool.length; k++) {
-          for (let l = k + 1; l < limitedCourtPool.length; l++) {
-            collectGroup(
-              [
-                limitedCourtPool[i],
-                limitedCourtPool[j],
-                limitedCourtPool[k],
-                limitedCourtPool[l],
-              ],
-              Math.floor(i / 4) +
-                Math.floor(j / 4) +
-                Math.floor(k / 4) +
-                Math.floor(l / 4)
-            );
-          }
-        }
-      }
-    }
   }
 
-  if (rawList.length === 0) {
+  if (evaluatedRaw.length === 0) {
     return null;
   }
 
-  interface RankedReservationItem {
-    teamA: [SessionPlayer, SessionPlayer];
-    teamB: [SessionPlayer, SessionPlayer];
-    groupSig: string;
+  interface RankedPlanItem {
+    raw: RawPlanCandidate;
     allowedSpreadStep?: number;
+    isCoPlayerHardBlockRelaxed: boolean;
     isRelaxedReservation: boolean;
-    stageDescription: string;
     cost: number;
-    recentFiveOverlapCount: number;
-    cumulativeMeetingsCount: number;
   }
 
-  const computeReservationCost = (
-    r: RawReservationCandidate,
-    useDowngradedCoPlayerPenalty: boolean
+  const buildCost = (
+    r: RawPlanCandidate,
+    useDowngradedCoPenalty: boolean,
+    extraPenalty = 0
   ) => {
-    const coPenalty = useDowngradedCoPlayerPenalty
+    const coPenalty = useDowngradedCoPenalty
       ? r.coPlayerEval.downgradedSoftPenaltyScore
       : r.coPlayerEval.softPenaltyScore;
+    // 신선도 타이브레이커(최근 5경기 겹침 적은 조합 우선) 포함
+    const freshnessTieBreak =
+      r.coPlayerEval.recentFiveOverlapCount * 15 +
+      r.coPlayerEval.cumulativeMeetingsCount * 10;
 
-    // 희망 파트너(-1,500점) + 최근 동반자 소프트 페널티(400/300/200점) + groupSpread(1:1) + 코트 투입 순번(최대 50점 상한) + 경기 수 + teamDiff(1:1)
     return (
       -r.partnerMatches * 1500 +
       coPenalty +
+      freshnessTieBreak +
       r.groupSpread +
-      r.courtRankCost +
+      r.teamDiff +
+      r.waitPriorityCost +
       r.gameCountCost +
-      r.teamDiff
+      r.courtRankCost +
+      extraPenalty
     );
   };
 
-  // [완화 1단계] 1순위(기피 0) + 2순위(성별 조합 유효) + 3순위(최근 동반자 하드블록 0)을 유지한 채
-  // 4순위(groupSpread)를 200 -> 250 -> 300 -> 350점까지 단계적으로 확장하며 탐색
-  const stage1Pool: RankedReservationItem[] = [];
-  for (const spreadStep of STEPWISE_SPREAD_THRESHOLDS) {
-    const matched = rawList.filter(
-      (r) =>
-        r.matchesTypeFilter &&
-        r.coPlayerEval.hardBlockCount === 0 &&
-        r.groupSpread <= spreadStep
-    );
-    if (matched.length > 0) {
-      for (const r of matched) {
-        stage1Pool.push({
-          teamA: r.teamA,
-          teamB: r.teamB,
-          groupSig: r.groupSig,
-          allowedSpreadStep: spreadStep,
-          isRelaxedReservation: false,
-          stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · 허용폭 ${spreadStep}점 동급 밸런스)`,
-          cost: computeReservationCost(r, false),
-          recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
-          cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
-        });
-      }
-      break;
-    }
-  }
-
-  // [완화 2단계] 1단계(200~350점)에서 조합이 없으면, 3순위(최근 동반자 회피)의 하드 블록을 소프트 페널티로 격하시켜 재탐색
-  const stage2Pool: RankedReservationItem[] = [];
-  if (stage1Pool.length === 0) {
+  const pickBySpreadSteps = (
+    predicate: (r: RawPlanCandidate) => boolean,
+    useDowngradedCoPenalty: boolean,
+    markHardBlockRelaxed: boolean
+  ): RankedPlanItem[] => {
     for (const spreadStep of STEPWISE_SPREAD_THRESHOLDS) {
-      const matched = rawList.filter(
-        (r) => r.matchesTypeFilter && r.groupSpread <= spreadStep
+      const matched = evaluatedRaw.filter(
+        (r) => predicate(r) && r.groupSpread <= spreadStep
       );
       if (matched.length > 0) {
-        for (const r of matched) {
-          stage2Pool.push({
-            teamA: r.teamA,
-            teamB: r.teamB,
-            groupSig: r.groupSig,
+        return matched
+          .map((r) => ({
+            raw: r,
             allowedSpreadStep: spreadStep,
+            isCoPlayerHardBlockRelaxed:
+              markHardBlockRelaxed && r.coPlayerEval.hardBlockCount > 0,
             isRelaxedReservation: false,
-            stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · 동반자 하드블록 완화)`,
-            cost: computeReservationCost(r, true),
-            recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
-            cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
-          });
-        }
-        break;
+            cost: buildCost(r, useDowngradedCoPenalty),
+          }))
+          .sort((a, b) => a.cost - b.cost);
       }
     }
-  }
+    return [];
+  };
 
-  // [완화 3단계] 위 두 단계 완화로도 끝내 조합이 나오지 않으면,
-  // 1순위(기피 인원 회피)와 2순위(성별 조합 유효성)만 최소 안전장치로 유지한 채 예약매칭 강제 생성
-  // -> "조건을 완화하여 생성된 예약매칭입니다" 경고 배지(isRelaxedReservation: true) 필수 표시
-  const stage3ForcedPool: RankedReservationItem[] = [];
-  const validGenderOnly = rawList.filter((r) => r.isValidGenderCombo);
-  const poolForStage3 = validGenderOnly.length > 0 ? validGenderOnly : rawList;
+  const canMix = preferMix && waitingOnlyIds.size > 0 && courtIds.size > 0;
 
-  for (const r of poolForStage3) {
-    const typeFilterPenalty = r.matchesTypeFilter ? 0 : 1000;
-    stage3ForcedPool.push({
-      teamA: r.teamA,
-      teamB: r.teamB,
-      groupSig: r.groupSig,
+  // Tier 1: 정상 혼합 (종목 일치 + 성별 정상 + 동적 하드블록 0 + spread 200~350)
+  const tier1Mix = canMix
+    ? pickBySpreadSteps(
+        (r) =>
+          r.isMixedFromBothGroups &&
+          r.matchesTypeFilter &&
+          r.coPlayerEval.hardBlockCount === 0,
+        false,
+        false
+      )
+    : [];
+
+  // Tier 2 (안 1 권장): 최근 동반자 하드블록만 소프트 페널티로 완화한 혼합
+  const tier2RelaxedMix = canMix
+    ? pickBySpreadSteps(
+        (r) => r.isMixedFromBothGroups && r.matchesTypeFilter,
+        true,
+        true
+      )
+    : [];
+
+  // Tier 3: 비혼합 (대기자 4명 또는 동일 코트 4명 — 정상 먼저, 없으면 하드블록 완화)
+  const tier3StrictNonMix = pickBySpreadSteps(
+    (r) => r.matchesTypeFilter && r.coPlayerEval.hardBlockCount === 0,
+    false,
+    false
+  );
+  const tier3RelaxedNonMix = pickBySpreadSteps(
+    (r) => r.matchesTypeFilter,
+    true,
+    true
+  );
+
+  // Tier 4: 최후 조건 완화 폴백 (성별 조합 유효성 우선 유지, 편차/타종목 허용)
+  const balancedOnly = evaluatedRaw.filter((r) => r.isBalancedGender);
+  const stage4Source = balancedOnly.length > 0 ? balancedOnly : evaluatedRaw;
+  const tier4Forced: RankedPlanItem[] = stage4Source
+    .map((r) => ({
+      raw: r,
+      isCoPlayerHardBlockRelaxed: r.coPlayerEval.hardBlockCount > 0,
       isRelaxedReservation: true,
-      stageDescription: `📌 예약매칭 (대기 ${fixedWaiting.length}명 전원 + 코트 ${neededFromCourt}명 · A팀[최강+최약] vs B팀[중간+중간])`,
-      cost: computeReservationCost(r, true) + typeFilterPenalty,
-      recentFiveOverlapCount: r.coPlayerEval.recentFiveOverlapCount,
-      cumulativeMeetingsCount: r.coPlayerEval.cumulativeMeetingsCount,
-    });
-  }
+      cost: buildCost(r, true, r.matchesTypeFilter ? 0 : 1000),
+    }))
+    .sort((a, b) => a.cost - b.cost);
 
-  stage1Pool.sort((a, b) => a.cost - b.cost);
-  stage2Pool.sort((a, b) => a.cost - b.cost);
-  stage3ForcedPool.sort((a, b) => a.cost - b.cost);
+  const tierOrder = [
+    ...tier1Mix,
+    ...tier2RelaxedMix,
+    ...tier3StrictNonMix,
+    ...tier3RelaxedNonMix,
+    ...tier4Forced,
+  ];
 
-  const primaryPool =
-    stage1Pool.length > 0
-      ? stage1Pool
-      : stage2Pool.length > 0
-        ? stage2Pool
-        : stage3ForcedPool;
-
-  // '멤버 바꾸기' 순환을 위해 중복 시그니처 없이 전체 우선순위 큐 구성
   const seenSigs = new Set<string>();
-  const combinedCandidates: RankedReservationItem[] = [];
-  for (const item of [...stage1Pool, ...stage2Pool, ...stage3ForcedPool]) {
-    if (!seenSigs.has(item.groupSig)) {
-      seenSigs.add(item.groupSig);
-      combinedCandidates.push(item);
+  const combinedQueue: RankedPlanItem[] = [];
+  for (const item of tierOrder) {
+    if (!seenSigs.has(item.raw.groupSig)) {
+      seenSigs.add(item.raw.groupSig);
+      combinedQueue.push(item);
     }
   }
 
-  if (combinedCandidates.length === 0) {
+  if (combinedQueue.length === 0) {
     return null;
   }
 
-  let chosen = combinedCandidates[stepIndex % combinedCandidates.length];
-  if (stepIndex === 0 && primaryPool.length > 0) {
-    const minResCost = primaryPool[0].cost;
-    const resBand = Math.max(60, Math.abs(minResCost) * 0.25);
-    const nearResPool = primaryPool
-      .filter((c) => c.cost <= minResCost + resBand)
-      .slice(0, 8);
-    const resWeights = nearResPool.map((c) =>
-      Math.max(
-        0.02,
-        1 /
-          Math.pow(
-            1 + c.recentFiveOverlapCount * 3 + c.cumulativeMeetingsCount * 2.5,
-            1.6
-          )
-      )
-    );
-    const resTotal = resWeights.reduce((acc, w) => acc + w, 0);
-    let rTarget = Math.random() * resTotal;
-    chosen = nearResPool[0];
-    for (let idx = 0; idx < nearResPool.length; idx++) {
-      rTarget -= resWeights[idx];
-      if (rTarget <= 0) {
-        chosen = nearResPool[idx];
-        break;
-      }
-    }
-  }
+  const chosen = combinedQueue[stepIndex % combinedQueue.length];
+  const { waitingCount, courtCount } = chosen.raw;
+  const mixBreakdownLabel =
+    waitingCount >= 1 && courtCount >= 1
+      ? endedCourtSourceIds
+        ? courtNumber
+          ? `혼합 (대기 ${waitingCount} · 종료 ${courtNumber}번코트 ${courtCount})`
+          : `혼합 (대기 ${waitingCount} · 종료코트 ${courtCount})`
+        : courtNumber
+          ? `혼합 (대기 ${waitingCount} · ${courtNumber}번코트 ${courtCount})`
+          : `혼합 (대기 ${waitingCount} · 코트 ${courtCount})`
+      : courtCount === 4
+        ? "동일 코트 4인"
+        : "대기 4인";
+
+  const summaryPrefix = replacementReason
+    ? `📌 예약매칭 (${mixBreakdownLabel} · ${replacementReason})`
+    : `📌 예약매칭 (${mixBreakdownLabel})`;
 
   return buildMatchGameFromTeams(
-    chosen.teamA,
-    chosen.teamB,
-    chosen.stageDescription,
+    chosen.raw.teamA,
+    chosen.raw.teamB,
+    summaryPrefix,
     preferencesMap,
     existingId,
     true,
@@ -1623,6 +1669,253 @@ export function generateReservationMatchDraft(
     chosen.allowedSpreadStep,
     waitingPlayers,
     appliedHardBlockGap,
-    chosen.isRelaxedReservation
+    chosen.isRelaxedReservation,
+    undefined,
+    {
+      sourceCourtNumber: courtNumber,
+      sourceCourtRank: courtRank,
+      mixBreakdownLabel,
+      isCoPlayerHardBlockRelaxed: chosen.isCoPlayerHardBlockRelaxed,
+      replacementReason,
+    }
   );
+}
+
+/**
+ * 실제 코트 종료 또는 선수현황 휴식/퇴장 반영 시 종료 코트의 잠정안을 재검증하고,
+ * 결원이 발생하면 [기존 유지 -> 부분 교체 -> 전체 재탐색] 순으로 즉시 대안을 산출합니다.
+ */
+export function revalidateOrReplanEndedCourtMatch(
+  previousPlan: MatchGame | null,
+  endedCourtPlayerIds: number[],
+  availableWaitingPlayers: SessionPlayer[],
+  options: {
+    courtNumber?: number;
+    courtRank?: number;
+    preferredType?: MatchType | "ALL";
+    preferencesMap?: Record<number, MemberPreferenceDto>;
+    matchHistory?: ConfirmedMatchHistoryEntry[];
+    activeEligiblePoolSize?: number;
+    thresholds?: HardBlockPoolThresholds;
+    playerNameMap?: Map<number, string>;
+  } = {}
+): EndedCourtReplanResult {
+  const {
+    courtNumber = previousPlan?.sourceCourtNumber,
+    courtRank = previousPlan?.sourceCourtRank,
+    preferredType = "ALL",
+    preferencesMap,
+    matchHistory = [],
+    activeEligiblePoolSize,
+    thresholds = DEFAULT_HARD_BLOCK_THRESHOLDS,
+    playerNameMap,
+  } = options;
+
+  if (availableWaitingPlayers.length < 4) {
+    return {
+      match: null,
+      status: "INSUFFICIENT_PLAYERS",
+      reason: `참여 가능 선수 ${availableWaitingPlayers.length}명: 4인 경기 불가`,
+    };
+  }
+
+  const endedCourtIdSet = new Set(endedCourtPlayerIds);
+  const availableById = new Map<number, SessionPlayer>();
+  availableWaitingPlayers.forEach((p) => availableById.set(p.id, p));
+
+  const waitingWithoutEnded = availableWaitingPlayers.filter(
+    (p) => !endedCourtIdSet.has(p.id)
+  );
+  const stillAvailableEndedPlayers = availableWaitingPlayers.filter((p) =>
+    endedCourtIdSet.has(p.id)
+  );
+
+  if (!previousPlan) {
+    const freshPlan = generateConditionalCourtMixPlan(
+      waitingWithoutEnded,
+      stillAvailableEndedPlayers,
+      {
+        courtNumber,
+        courtRank,
+        preferredType,
+        preferencesMap,
+        matchHistory,
+        activeEligiblePoolSize,
+        thresholds,
+        preferMix: true,
+        endedCourtSourceIds: endedCourtIdSet,
+      }
+    );
+    return {
+      match: freshPlan,
+      status: "REPLANNED",
+    };
+  }
+
+  const prevIds = [...previousPlan.teamA, ...previousPlan.teamB];
+  const keptPlayers = prevIds
+    .map((id) => availableById.get(id))
+    .filter((p): p is SessionPlayer => p !== undefined);
+  const droppedIds = prevIds.filter((id) => !availableById.has(id));
+
+  // 1) 기존 잠정안 선수 4명 모두 유효하고 기피/성별 조건을 유지하는 경우: 최신 팀 분할/이력으로 그대로 유지
+  if (droppedIds.length === 0 && keptPlayers.length === 4) {
+    const detected = detectMatchType(keptPlayers);
+    const typeOk =
+      isBalancedGenderQuartet(keptPlayers) &&
+      (preferredType === "ALL" || detected === preferredType);
+    if (!hasAnyAvoidInGroup(keptPlayers, preferencesMap) && typeOk) {
+      const keptResult = generateConditionalCourtMixPlan(
+        waitingWithoutEnded,
+        stillAvailableEndedPlayers,
+        {
+          courtNumber,
+          courtRank,
+          preferredType,
+          preferencesMap,
+          existingId: previousPlan.id,
+          matchHistory,
+          activeEligiblePoolSize,
+          thresholds,
+          preferMix: true,
+          lockedKeepPlayers: keptPlayers,
+          replacementReason: previousPlan.replacementReason,
+          endedCourtSourceIds: endedCourtIdSet,
+        }
+      );
+      if (keptResult) {
+        return { match: keptResult, status: "KEPT" };
+      }
+    }
+  }
+
+  const droppedNames = droppedIds
+    .map((id) => playerNameMap?.get(id) ?? `#${id}`)
+    .join("·");
+
+  // 2) 부분 교체: 휴식·제외된 자리만 대체 선수로 채움 (정책상 부적절하면 전체 재탐색 비교)
+  let partialCandidate: MatchGame | null = null;
+  if (keptPlayers.length >= 1 && keptPlayers.length <= 3) {
+    partialCandidate = generateConditionalCourtMixPlan(
+      waitingWithoutEnded,
+      stillAvailableEndedPlayers,
+      {
+        courtNumber,
+        courtRank,
+        preferredType,
+        preferencesMap,
+        existingId: previousPlan.id,
+        matchHistory,
+        activeEligiblePoolSize,
+        thresholds,
+        preferMix: true,
+        lockedKeepPlayers: keptPlayers,
+        endedCourtSourceIds: endedCourtIdSet,
+      }
+    );
+
+    if (partialCandidate && !partialCandidate.isRelaxedReservation) {
+      const keptIdSet = new Set(keptPlayers.map((p) => p.id));
+      const addedIds = [
+        ...partialCandidate.teamA,
+        ...partialCandidate.teamB,
+      ].filter((id) => !keptIdSet.has(id));
+      const addedNames = addedIds
+        .map((id) => availableById.get(id)?.name ?? `#${id}`)
+        .join("·");
+      const reason =
+        droppedNames && addedNames
+          ? `${droppedNames} 제외 → ${addedNames} 대체`
+          : droppedNames
+            ? `${droppedNames} 제외 반영`
+            : undefined;
+      return {
+        match: {
+          ...partialCandidate,
+          replacementReason: reason,
+          mixBreakdownLabel: partialCandidate.mixBreakdownLabel,
+        },
+        status: "PARTIAL_REPLACED",
+        reason,
+      };
+    }
+  }
+
+  // 3) 전체 재탐색: 남은 가용 선수 전체에서 안 1 기준 재조합
+  const fullReplanned = generateConditionalCourtMixPlan(
+    waitingWithoutEnded,
+    stillAvailableEndedPlayers,
+    {
+      courtNumber,
+      courtRank,
+      preferredType,
+      preferencesMap,
+      existingId: previousPlan.id,
+      matchHistory,
+      activeEligiblePoolSize,
+      thresholds,
+      preferMix: true,
+      endedCourtSourceIds: endedCourtIdSet,
+    }
+  );
+
+  if (fullReplanned && (!fullReplanned.isRelaxedReservation || !partialCandidate)) {
+    const reason = droppedNames
+      ? `${droppedNames} 제외 → 전체 재탐색`
+      : "최신 상태 반영 재탐색";
+    return {
+      match: {
+        ...fullReplanned,
+        replacementReason: reason,
+      },
+      status: "REPLANNED",
+      reason,
+    };
+  }
+
+  if (partialCandidate) {
+    const reason = droppedNames
+      ? `${droppedNames} 제외 → 부분 대체(조건 완화)`
+      : "부분 대체(조건 완화)";
+    return {
+      match: {
+        ...partialCandidate,
+        replacementReason: reason,
+      },
+      status: "PARTIAL_REPLACED",
+      reason,
+    };
+  }
+
+  return {
+    match: null,
+    status: "INSUFFICIENT_PLAYERS",
+    reason: "기피·성별 조건을 만족하는 매칭 조합을 만들 수 없습니다.",
+  };
+}
+
+/**
+ * 하위 호환용 래퍼: 신규 조건부 혼합 예약매칭 엔진을 호출합니다.
+ */
+export function generateReservationMatchDraft(
+  waitingPlayers: SessionPlayer[],
+  courtOrderedPlayers: SessionPlayer[],
+  preferredType: MatchType | "ALL" = "ALL",
+  preferencesMap?: Record<number, MemberPreferenceDto>,
+  stepIndex = 0,
+  existingId?: string,
+  matchHistory: ConfirmedMatchHistoryEntry[] = [],
+  activeEligiblePoolSize?: number,
+  thresholds: HardBlockPoolThresholds = DEFAULT_HARD_BLOCK_THRESHOLDS
+): MatchGame | null {
+  return generateConditionalCourtMixPlan(waitingPlayers, courtOrderedPlayers, {
+    preferredType,
+    preferencesMap,
+    stepIndex,
+    existingId,
+    matchHistory,
+    activeEligiblePoolSize,
+    thresholds,
+    preferMix: true,
+  });
 }

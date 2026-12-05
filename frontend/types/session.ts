@@ -93,8 +93,13 @@ export interface MatchGame {
   matchType: MatchType;
   status: MatchStatus;
   origin: "AUTO" | "MANUAL";
-  isReservedMatch?: boolean; // 선수현황 3인 이하 시 코트 선투입 인원과 혼합된 예약매칭 여부
+  isReservedMatch?: boolean; // 코트 투입 순서 기반 혼합/조건부 예약매칭 여부
   isRelaxedReservation?: boolean; // 조건을 완화하여 생성된 예약매칭 여부 (경고 배지 표시용)
+  sourceCourtNumber?: number; // 조건부 잠정안 기준 코트 번호
+  sourceCourtRank?: number; // 코트 투입 순번 (1순번, 2순번...)
+  mixBreakdownLabel?: string; // 혼합 구성 요약 (예: "혼합 (대기 2 · 1번코트 2)", "대기 4인")
+  isCoPlayerHardBlockRelaxed?: boolean; // 안 1 혼합을 위해 최근 동반자 하드 블록을 완화했는지 여부
+  replacementReason?: string; // 휴식/상태 변화에 따른 부분 교체·재탐색 사유
   teamA: [number, number]; // SessionPlayer.id 2명
   teamB: [number, number]; // SessionPlayer.id 2명
   courtNumber?: number;
@@ -123,6 +128,13 @@ export interface CourtInfo {
   assignedOrder?: number;
 }
 
+export interface EndedCourtContextSnapshot {
+  courtNumber: number;
+  endedPlayerIds: number[];
+  plan: MatchGame | null;
+  notice?: string;
+}
+
 export interface PersistedSessionState {
   version: 1;
   meetupId: number;
@@ -136,6 +148,8 @@ export interface PersistedSessionState {
   >;
   courtActiveOverrides: Record<number, boolean>;
   draftMatch: MatchGame | null;
+  endedCourtContext?: EndedCourtContextSnapshot | null;
+  selectedPlanCourtNumber?: number | null;
   dismissedAutoReservationSig: string | null;
   rematchStep: number;
   confirmedMatchHistory: ConfirmedMatchHistoryEntry[];

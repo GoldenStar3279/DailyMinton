@@ -37,6 +37,7 @@ import type {
 import type {
   ConfirmedMatchHistoryEntry,
   CourtInfo,
+  EndedCourtContextSnapshot,
   HardBlockPoolThresholds,
   MatchDecisionLogEntry,
   MatchGame,
@@ -52,7 +53,7 @@ import {
   detectMatchType,
   evaluateCoPlayerHistory,
   generateAutoMatchDraft,
-  generateReservationMatchDraft,
+  generateConditionalCourtMixPlan,
   getAdjustedGradeLabel,
   getEffectiveMatchingElo,
   hasAnyAvoidInGroup,
@@ -61,6 +62,7 @@ import {
   isPreferredPartnerPair,
   rematchByEloRanking,
   resolveDynamicHardBlockGap,
+  revalidateOrReplanEndedCourtMatch,
 } from "@/utils/matchingEngine";
 
 const DESIGNATED_SHUTTLECOCKS = [
@@ -265,6 +267,7 @@ function repairSessionConsistency(params: {
     { currentMatchId: string; assignedOrder: number }
   >;
   draftMatch: MatchGame | null;
+  endedCourtContext?: EndedCourtContextSnapshot | null;
 }): {
   players: SessionPlayer[];
   waitingMatches: MatchGame[];
@@ -274,6 +277,7 @@ function repairSessionConsistency(params: {
     { currentMatchId: string; assignedOrder: number }
   >;
   draftMatch: MatchGame | null;
+  endedCourtContext: EndedCourtContextSnapshot | null;
 } {
   const normalizedPlayers = normalizeSessionPlayers(params.players);
   const playerById = new Map<number, SessionPlayer>();
@@ -408,12 +412,41 @@ function repairSessionConsistency(params: {
     }
   }
 
+  let repairedEndedCourtContext: EndedCourtContextSnapshot | null = null;
+  if (params.endedCourtContext) {
+    const rawCtx = params.endedCourtContext;
+    const validEndedIds = Array.isArray(rawCtx.endedPlayerIds)
+      ? rawCtx.endedPlayerIds.filter((id) => repairedPlayerMap.has(id))
+      : [];
+    let validPlan: MatchGame | null = rawCtx.plan ?? null;
+    if (validPlan) {
+      const pIds = [...validPlan.teamA, ...validPlan.teamB];
+      const isOk =
+        pIds.length === 4 &&
+        new Set(pIds).size === 4 &&
+        !pIds.some((id) => waitingPlayerIds.has(id)) &&
+        pIds.every((id) => repairedPlayerMap.get(id)?.status === "WAITING");
+      if (!isOk) {
+        validPlan = null;
+      }
+    }
+    if (validEndedIds.length > 0 || validPlan !== null || rawCtx.notice) {
+      repairedEndedCourtContext = {
+        courtNumber: Number(rawCtx.courtNumber) || 0,
+        endedPlayerIds: validEndedIds,
+        plan: validPlan,
+        notice: rawCtx.notice,
+      };
+    }
+  }
+
   return {
     players: repairedPlayers,
     waitingMatches: cleanedWaitingMatches,
     activeCourtMatches: cleanedActiveCourtMatches,
     courtAssignmentMap: cleanedAssignments,
     draftMatch: repairedDraft,
+    endedCourtContext: repairedEndedCourtContext,
   };
 }
 
@@ -480,6 +513,8 @@ function serializeCoreSessionState(
     courtAssignmentMap: state.courtAssignmentMap,
     courtActiveOverrides: state.courtActiveOverrides,
     draftMatch: state.draftMatch,
+    endedCourtContext: state.endedCourtContext ?? null,
+    selectedPlanCourtNumber: state.selectedPlanCourtNumber ?? null,
     dismissedAutoReservationSig: state.dismissedAutoReservationSig,
     rematchStep: state.rematchStep,
     confirmedMatchHistory: state.confirmedMatchHistory,
@@ -760,13 +795,11 @@ function SessionMatchContent() {
     ConfirmedMatchHistoryEntry[]
   >([]);
 
-  // [명세 7번] 운영진 공백 시 자동 승인(Auto-Confirm) 45초 카운트다운 상태 및 2초 비관적 락 상태
-  const [autoConfirmTimerState, setAutoConfirmTimerState] = useState<{
-    draftId: string;
-    remainingSec: number;
-  }>({ draftId: "", remainingSec: 45 });
-  const [pessimisticLockedDraftId, setPessimisticLockedDraftId] = useState<
-    string | null
+  // 코트 종료 후 선수현황 복귀·휴식 반영 동안 유지되는 직전 종료 코트 조건부 잠정안 컨텍스트
+  const [endedCourtContext, setEndedCourtContext] =
+    useState<EndedCourtContextSnapshot | null>(null);
+  const [selectedPlanCourtNumber, setSelectedPlanCourtNumber] = useState<
+    number | null
   >(null);
 
   // [명세 3번] 대기 풀(대기+휴식) 인원수에 따른 최근 동반자 하드 블록 동적 완화 임계값 (기본 12명, 8명)
@@ -925,6 +958,7 @@ function SessionMatchContent() {
           snap.courtAssignmentMap
         ),
         draftMatch: snap.draftMatch ?? null,
+        endedCourtContext: snap.endedCourtContext ?? null,
       });
       const nextWaiting = repaired.waitingMatches;
       const nextActive = repaired.activeCourtMatches;
@@ -933,6 +967,11 @@ function SessionMatchContent() {
         snap.courtActiveOverrides
       );
       const nextDraft = repaired.draftMatch;
+      const nextEndedCourtContext = repaired.endedCourtContext;
+      const nextSelectedPlanCourt =
+        typeof snap.selectedPlanCourtNumber === "number"
+          ? snap.selectedPlanCourtNumber
+          : null;
       const nextDismissed = snap.dismissedAutoReservationSig ?? null;
       const nextRematchStep =
         typeof snap.rematchStep === "number" &&
@@ -956,6 +995,8 @@ function SessionMatchContent() {
       setCourtAssignmentMap(nextAssignments);
       setCourtActiveOverrides(nextOverrides);
       setDraftMatch(nextDraft);
+      setEndedCourtContext(nextEndedCourtContext);
+      setSelectedPlanCourtNumber(nextSelectedPlanCourt);
       setDismissedAutoReservationSig(nextDismissed);
       setRematchStep(nextRematchStep);
       setConfirmedMatchHistory(nextHistory);
@@ -972,12 +1013,14 @@ function SessionMatchContent() {
       if (syncPersistedFingerprint) {
         lastPersistedCoreRef.current = serializeCoreSessionState({
           meetupId,
-          players: resolvedPlayers,
+          players: repaired.players,
           waitingMatches: nextWaiting,
           activeCourtMatches: nextActive,
           courtAssignmentMap: nextAssignments,
           courtActiveOverrides: nextOverrides,
           draftMatch: nextDraft,
+          endedCourtContext: nextEndedCourtContext,
+          selectedPlanCourtNumber: nextSelectedPlanCourt,
           dismissedAutoReservationSig: nextDismissed,
           rematchStep: nextRematchStep,
           confirmedMatchHistory: nextHistory,
@@ -998,12 +1041,14 @@ function SessionMatchContent() {
         version: 1,
         meetupId,
         updatedAt: snap.updatedAt,
-        players: resolvedPlayers,
+        players: repaired.players,
         waitingMatches: nextWaiting,
         activeCourtMatches: nextActive,
         courtAssignmentMap: nextAssignments,
         courtActiveOverrides: nextOverrides,
         draftMatch: nextDraft,
+        endedCourtContext: nextEndedCourtContext,
+        selectedPlanCourtNumber: nextSelectedPlanCourt,
         dismissedAutoReservationSig: nextDismissed,
         rematchStep: nextRematchStep,
         confirmedMatchHistory: nextHistory,
@@ -1155,7 +1200,8 @@ function SessionMatchContent() {
             )
           );
           if (
-            dbSnapshot === null &&
+            (dbSnapshot === null ||
+              dbSnapshot.updatedAt < latestLocalTimestamp) &&
             latestPersistSnapshotRef.current &&
             !isDirtyPendingDbRef.current
           ) {
@@ -1182,6 +1228,8 @@ function SessionMatchContent() {
           courtAssignmentMap: {},
           courtActiveOverrides: {},
           draftMatch: null,
+          endedCourtContext: null,
+          selectedPlanCourtNumber: null,
           dismissedAutoReservationSig: null,
           rematchStep: 0,
           confirmedMatchHistory: [],
@@ -1213,6 +1261,8 @@ function SessionMatchContent() {
       courtAssignmentMap,
       courtActiveOverrides,
       draftMatch,
+      endedCourtContext,
+      selectedPlanCourtNumber,
       dismissedAutoReservationSig,
       rematchStep,
       confirmedMatchHistory,
@@ -1260,6 +1310,8 @@ function SessionMatchContent() {
     courtAssignmentMap,
     courtActiveOverrides,
     draftMatch,
+    endedCourtContext,
+    selectedPlanCourtNumber,
     dismissedAutoReservationSig,
     rematchStep,
     confirmedMatchHistory,
@@ -1315,21 +1367,39 @@ function SessionMatchContent() {
     return map;
   }, [players]);
 
+  // 코트에 먼저 투입된 순서(assignedOrder 오름차순, 동률 시 투입 큐 순)로 정렬된 진행 중 매치 목록
+  const orderedActiveCourtMatches = useMemo(() => {
+    return [...activeCourtMatches]
+      .map((m, idx) => ({
+        match: m,
+        order:
+          typeof m.courtNumber === "number" &&
+          courtAssignmentMap[m.courtNumber]?.assignedOrder
+            ? courtAssignmentMap[m.courtNumber].assignedOrder
+            : idx + 1,
+        idx,
+      }))
+      .sort((a, b) =>
+        a.order !== b.order ? a.order - b.order : a.idx - b.idx
+      )
+      .map((entry) => entry.match);
+  }, [activeCourtMatches, courtAssignmentMap]);
+
   // 코트에 먼저 투입된 순서(1순번, 2순번, 3순번...) 매핑 및 코트 투입 선수 매핑
   const courtEntryRankMap = useMemo(() => {
     const map = new Map<string, number>();
-    activeCourtMatches.forEach((m, idx) => {
+    orderedActiveCourtMatches.forEach((m, idx) => {
       map.set(m.id, idx + 1);
     });
     return map;
-  }, [activeCourtMatches]);
+  }, [orderedActiveCourtMatches]);
 
   const playerInGameCourtMap = useMemo(() => {
     const map = new Map<
       number,
       { courtNumber: number; entryRank: number }
     >();
-    activeCourtMatches.forEach((m, idx) => {
+    orderedActiveCourtMatches.forEach((m, idx) => {
       const rank = idx + 1;
       const cNum = m.courtNumber ?? 0;
       [...m.teamA, ...m.teamB].forEach((pid) => {
@@ -1337,7 +1407,7 @@ function SessionMatchContent() {
       });
     });
     return map;
-  }, [activeCourtMatches]);
+  }, [orderedActiveCourtMatches]);
 
   // 확정된 대기현황(waitingMatches)에 이미 편성된 선수 ID 집합
   const confirmedReservedIds = useMemo(() => {
@@ -1363,7 +1433,7 @@ function SessionMatchContent() {
   // 코트현황에서 먼저 투입된 코트 순(투입 1순번 -> 2순번 -> ...)으로 정렬된 진행중 선수 목록
   const courtOrderedPlayers = useMemo(() => {
     const list: SessionPlayer[] = [];
-    activeCourtMatches.forEach((m) => {
+    orderedActiveCourtMatches.forEach((m) => {
       [...m.teamA, ...m.teamB].forEach((pid) => {
         if (confirmedReservedIds.has(pid)) return;
         const p = playerMap.get(pid);
@@ -1371,38 +1441,40 @@ function SessionMatchContent() {
       });
     });
     return list;
-  }, [activeCourtMatches, confirmedReservedIds, playerMap]);
+  }, [orderedActiveCourtMatches, confirmedReservedIds, playerMap]);
 
-  // 예약매칭 자동 활성화 조건:
-  // 선수현황에 대기 중인 인원이 1~3명(3인 이하) 있고, 코트현황에 투입된 인원이 있으며, 합산 가용 인원이 4명 이상일 때
-  const isReservationModeActive = useMemo(
+  const emptyActiveCourts = useMemo(
+    () => courts.filter((c) => c.isActive && !c.currentMatchId),
+    [courts]
+  );
+  const hasEmptyActiveCourt = emptyActiveCourts.length > 0;
+
+  // 조건부 혼합 잠정안(예약매칭) 활성화 조건:
+  // 진행 중인 코트가 있고, (현재 비어 있는 활성 코트가 없거나 OR 대기 풀 인원이 4명 미만일 때)
+  const isConditionalMixMode = useMemo(
     () =>
-      unassignedWaitingPool.length >= 1 &&
-      unassignedWaitingPool.length <= 3 &&
-      activeCourtMatches.length > 0 &&
-      unassignedWaitingPool.length + courtOrderedPlayers.length >= 4,
+      orderedActiveCourtMatches.length > 0 &&
+      (!hasEmptyActiveCourt || unassignedWaitingPool.length < 4),
     [
+      orderedActiveCourtMatches.length,
+      hasEmptyActiveCourt,
       unassignedWaitingPool.length,
-      activeCourtMatches.length,
-      courtOrderedPlayers.length,
     ]
   );
 
-  const currentReservationStateSig = useMemo(() => {
-    if (!isReservationModeActive) return "";
+  const currentConditionalStateSig = useMemo(() => {
+    if (!isConditionalMixMode) return "";
     const wIds = unassignedWaitingPool.map((p) => p.id).join(",");
     const cIds = courtOrderedPlayers.map((p) => p.id).join(",");
     return `${wIds}|${cIds}|${queueFilter}`;
   }, [
-    isReservationModeActive,
+    isConditionalMixMode,
     unassignedWaitingPool,
     courtOrderedPlayers,
     queueFilter,
   ]);
 
-  // [명세 7번] 운영진 공백 감지:
-  // 운영진 계정(모임장 LEADER / 운영진 ADMIN) 중 현재 코트에 투입되어 있지 않은(status !== "IN_GAME", 퇴장 제외) 인원이 0명으로 감지될 때
-  // (메인 화면 '운영진 부여' 시 role은 "ADMIN"으로 저장되므로 반드시 포함)
+  // 코트 밖 가용 운영진 0명 감지 (안내 배너용)
   const availableAdminsOutsideCourt = useMemo(
     () =>
       players.filter(
@@ -1432,73 +1504,81 @@ function SessionMatchContent() {
     [activeEligiblePoolSize, hardBlockThresholds]
   );
 
-  // 선수현황이 3인 이하이고 코트에 진행 인원이 있을 때 자동으로 생성되는 예약매칭 제안(Draft)
-  const autoReservationDraft = useMemo<MatchGame | null>(() => {
-    if (!isSessionHydrated) return null;
-    if (!isReservationModeActive) return null;
-    if (waitingMatches.some((m) => m.isReservedMatch)) return null;
+  // 모든 코트 투입 순번별 조건부 혼합 잠정안 계산 (코트 1순번 -> 2순번 -> ...)
+  const conditionalCourtPlans = useMemo<MatchGame[]>(() => {
+    if (!isSessionHydrated) return [];
+    if (!isConditionalMixMode) return [];
+
+    const plans: MatchGame[] = [];
+    orderedActiveCourtMatches.forEach((courtMatch, idx) => {
+      const courtPlayers = [...courtMatch.teamA, ...courtMatch.teamB]
+        .filter((pid) => !confirmedReservedIds.has(pid))
+        .map((pid) => playerMap.get(pid))
+        .filter((p): p is SessionPlayer => p !== undefined);
+
+      const plan = generateConditionalCourtMixPlan(
+        unassignedWaitingPool,
+        courtPlayers,
+        {
+          courtNumber: courtMatch.courtNumber,
+          courtRank: idx + 1,
+          preferredType: queueFilter,
+          preferencesMap,
+          stepIndex: rematchStep,
+          matchHistory: confirmedMatchHistory,
+          activeEligiblePoolSize,
+          thresholds: hardBlockThresholds,
+          preferMix: true,
+        }
+      );
+      if (plan) {
+        plans.push(plan);
+      }
+    });
+    return plans;
+  }, [
+    isSessionHydrated,
+    isConditionalMixMode,
+    orderedActiveCourtMatches,
+    confirmedReservedIds,
+    playerMap,
+    unassignedWaitingPool,
+    queueFilter,
+    preferencesMap,
+    rematchStep,
+    confirmedMatchHistory,
+    activeEligiblePoolSize,
+    hardBlockThresholds,
+  ]);
+
+  // 대기현황이 비어 있을 때 자동 노출되는 조건부 혼합 잠정안 (선택된 코트 또는 투입 1순번 코트)
+  const selectedConditionalPlan = useMemo<MatchGame | null>(() => {
+    if (!isConditionalMixMode) return null;
+    if (waitingMatches.length > 0) return null;
     if (
       dismissedAutoReservationSig &&
-      dismissedAutoReservationSig === currentReservationStateSig
+      dismissedAutoReservationSig === currentConditionalStateSig
     ) {
       return null;
     }
-    return generateReservationMatchDraft(
-      unassignedWaitingPool,
-      courtOrderedPlayers,
-      queueFilter,
-      preferencesMap,
-      rematchStep,
-      undefined,
-      confirmedMatchHistory,
-      activeEligiblePoolSize,
-      hardBlockThresholds
-    );
+    if (conditionalCourtPlans.length === 0) return null;
+    if (selectedPlanCourtNumber !== null) {
+      const matched = conditionalCourtPlans.find(
+        (p) => p.sourceCourtNumber === selectedPlanCourtNumber
+      );
+      if (matched) return matched;
+    }
+    return conditionalCourtPlans[0] ?? null;
   }, [
-    isSessionHydrated,
-    isReservationModeActive,
-    waitingMatches,
-    dismissedAutoReservationSig,
-    currentReservationStateSig,
-    unassignedWaitingPool,
-    courtOrderedPlayers,
-    queueFilter,
-    preferencesMap,
-    rematchStep,
-    confirmedMatchHistory,
-    activeEligiblePoolSize,
-    hardBlockThresholds,
-  ]);
-
-  // 운영진 공백(가용 운영진 0명) 상태에서 대기현황이 비어 있고 대기 인원이 4명 이상이면 자동으로 DRAFT 매칭 제안 생성
-  const autoVacuumDraft = useMemo<MatchGame | null>(() => {
-    if (!isAdminVacuumDetected) return null;
-    if (isReservationModeActive) return null;
-    if (waitingMatches.length > 0) return null;
-    if (unassignedWaitingPool.length < 4) return null;
-    return generateAutoMatchDraft(
-      unassignedWaitingPool,
-      queueFilter,
-      preferencesMap,
-      rematchStep,
-      confirmedMatchHistory,
-      activeEligiblePoolSize,
-      hardBlockThresholds
-    );
-  }, [
-    isAdminVacuumDetected,
-    isReservationModeActive,
+    isConditionalMixMode,
     waitingMatches.length,
-    unassignedWaitingPool,
-    queueFilter,
-    preferencesMap,
-    rematchStep,
-    confirmedMatchHistory,
-    activeEligiblePoolSize,
-    hardBlockThresholds,
+    dismissedAutoReservationSig,
+    currentConditionalStateSig,
+    conditionalCourtPlans,
+    selectedPlanCourtNumber,
   ]);
 
-  // 화면에 실제로 표시할 제안 카드 (수동/클릭 생성된 draftMatch 우선, 단 기피 인원이 포함되어 있으면 즉시 재계산하여 절대 노출되지 않도록 보장)
+  // 화면에 실제로 표시할 제안 카드 (종료된 코트 잠정안 / 수동·클릭 생성 draftMatch 우선, 단 기피 인원이 포함되어 있으면 즉시 재계산하여 절대 노출되지 않도록 보장)
   const activeDraftMatch = useMemo<MatchGame | null>(() => {
     if (draftMatch) {
       const draftPlayers = [...draftMatch.teamA, ...draftMatch.teamB]
@@ -1517,27 +1597,56 @@ function SessionMatchContent() {
         );
 
       if (!isDraftValid) {
-        return autoReservationDraft ?? autoVacuumDraft;
+        return endedCourtContext ? endedCourtContext.plan : selectedConditionalPlan;
       }
 
       if (
         draftPlayers.length === 4 &&
         hasAnyAvoidInGroup(draftPlayers, preferencesMap)
       ) {
-        if (
-          draftMatch.isReservedMatch ||
-          (unassignedWaitingPool.length <= 3 && activeCourtMatches.length > 0)
-        ) {
-          return generateReservationMatchDraft(
-            unassignedWaitingPool,
-            courtOrderedPlayers,
-            queueFilter,
+        if (endedCourtContext) {
+          const endedSet = new Set(endedCourtContext.endedPlayerIds);
+          const wOnly = unassignedWaitingPool.filter((p) => !endedSet.has(p.id));
+          const cOnly = unassignedWaitingPool.filter((p) => endedSet.has(p.id));
+          return generateConditionalCourtMixPlan(wOnly, cOnly, {
+            courtNumber: endedCourtContext.courtNumber,
+            preferredType: queueFilter,
             preferencesMap,
-            rematchStep,
-            draftMatch.id,
-            confirmedMatchHistory,
+            stepIndex: rematchStep,
+            existingId: draftMatch.id,
+            matchHistory: confirmedMatchHistory,
             activeEligiblePoolSize,
-            hardBlockThresholds
+            thresholds: hardBlockThresholds,
+            preferMix: true,
+            endedCourtSourceIds: endedSet,
+          });
+        }
+        if (draftMatch.isReservedMatch || isConditionalMixMode) {
+          const targetCourt =
+            orderedActiveCourtMatches.find(
+              (m) => m.courtNumber === draftMatch.sourceCourtNumber
+            ) ?? orderedActiveCourtMatches[0];
+          const courtPool = targetCourt
+            ? [...targetCourt.teamA, ...targetCourt.teamB]
+                .filter((pid) => !confirmedReservedIds.has(pid))
+                .map((pid) => playerMap.get(pid))
+                .filter((p): p is SessionPlayer => p !== undefined)
+            : courtOrderedPlayers;
+          return generateConditionalCourtMixPlan(
+            unassignedWaitingPool,
+            courtPool,
+            {
+              courtNumber: targetCourt?.courtNumber ?? draftMatch.sourceCourtNumber,
+              courtRank: draftMatch.sourceCourtRank ?? 1,
+              preferredType: queueFilter,
+              preferencesMap,
+              stepIndex: rematchStep,
+              existingId: draftMatch.id,
+              matchHistory: confirmedMatchHistory,
+              activeEligiblePoolSize,
+              thresholds: hardBlockThresholds,
+              preferMix: true,
+            }
           );
         }
         return generateAutoMatchDraft(
@@ -1552,40 +1661,45 @@ function SessionMatchContent() {
       }
       return draftMatch;
     }
-    return autoReservationDraft ?? autoVacuumDraft;
+    if (endedCourtContext) {
+      return endedCourtContext.plan;
+    }
+    return selectedConditionalPlan;
   }, [
     draftMatch,
     playerMap,
     confirmedReservedIds,
     preferencesMap,
+    endedCourtContext,
+    selectedConditionalPlan,
     unassignedWaitingPool,
-    activeCourtMatches.length,
+    isConditionalMixMode,
+    orderedActiveCourtMatches,
     courtOrderedPlayers,
     queueFilter,
     rematchStep,
     confirmedMatchHistory,
     activeEligiblePoolSize,
     hardBlockThresholds,
-    autoReservationDraft,
-    autoVacuumDraft,
   ]);
 
-  // 실제로 화면(3. 대기현황)에 Draft 카드가 렌더링되는 경우에만 선수현황에서 제외
-  const isDraftVisible =
-    (isAdmin || isAdminVacuumDetected) && Boolean(activeDraftMatch);
+  // 실제로 화면(3. 대기현황)에 Draft 카드가 렌더링되는지 여부
+  const isDraftVisible = isAdmin && Boolean(activeDraftMatch);
 
+  // 확정된 대기현황(waitingMatches)에 편성된 인원만 선수현황에서 제외
+  // (조건부 예약매칭·자동매칭 잠정 Draft 인원은 실제 코트 종료 + 휴식 반영 완료 후 확정 전까지 선수현황에 계속 표시)
   const reservedPlayerIds = useMemo(() => {
+    return new Set(confirmedReservedIds);
+  }, [confirmedReservedIds]);
+
+  const provisionalDraftPlayerIds = useMemo(() => {
     const set = new Set<number>();
     if (isDraftVisible && activeDraftMatch) {
       activeDraftMatch.teamA.forEach((id) => set.add(id));
       activeDraftMatch.teamB.forEach((id) => set.add(id));
     }
-    waitingMatches.forEach((m) => {
-      m.teamA.forEach((id) => set.add(id));
-      m.teamB.forEach((id) => set.add(id));
-    });
     return set;
-  }, [isDraftVisible, activeDraftMatch, waitingMatches]);
+  }, [isDraftVisible, activeDraftMatch]);
 
   const displayedCourtMatchIds = useMemo(
     () =>
@@ -1745,18 +1859,21 @@ function SessionMatchContent() {
       activeCourtMatches,
       courtAssignmentMap,
       draftMatch,
+      endedCourtContext,
     });
     setPlayers(repaired.players);
     setWaitingMatches(repaired.waitingMatches);
     setActiveCourtMatches(repaired.activeCourtMatches);
     setCourtAssignmentMap(repaired.courtAssignmentMap);
     setDraftMatch(repaired.draftMatch);
+    setEndedCourtContext(repaired.endedCourtContext);
   }, [
     players,
     waitingMatches,
     activeCourtMatches,
     courtAssignmentMap,
     draftMatch,
+    endedCourtContext,
   ]);
 
   // 1) 정모 참석예정자 리스트 (status === "ARRIVED")
@@ -1846,7 +1963,8 @@ function SessionMatchContent() {
       (p) =>
         p.status === "WAITING" &&
         !reservedPlayerIds.has(p.id) &&
-        p.id !== swapTarget.oldPlayerId
+        !targetMatch.teamA.includes(p.id) &&
+        !targetMatch.teamB.includes(p.id)
     );
 
     const avoidFreeCandidates = rawSwapCandidates.filter(
@@ -2099,7 +2217,7 @@ function SessionMatchContent() {
       }
       if (reservedPlayerIds.has(playerId)) {
         alert(
-          "대기현황(또는 매칭 제안)에 편성된 선수입니다. 먼저 매칭에서 제외한 뒤 취소해주세요."
+          "확정된 대기현황에 편성된 선수입니다. 먼저 매칭에서 제외한 뒤 취소해주세요."
         );
         return;
       }
@@ -2107,25 +2225,84 @@ function SessionMatchContent() {
       setManualSelectedSlots((prev) =>
         prev.map((id) => (id === playerId ? null : id)) as ManualMatchSlots
       );
-      setPlayers((prev) =>
-        prev.map((p) =>
-          p.id === playerId
-            ? {
-              ...p,
-              cockSubmitted: false,
-              cockQuantity: 0,
-              cockSubmittedAt: undefined,
-              status: "ARRIVED",
-            }
-            : p
-        )
+
+      const nextPlayers = players.map((p) =>
+        p.id === playerId
+          ? {
+            ...p,
+            cockSubmitted: false,
+            cockQuantity: 0,
+            cockSubmittedAt: undefined,
+            status: "ARRIVED" as const,
+          }
+          : p
       );
+      setPlayers(nextPlayers);
+
+      if (endedCourtContext) {
+        const availableWaiting = nextPlayers.filter(
+          (p) => p.status === "WAITING" && !confirmedReservedIds.has(p.id)
+        );
+        const affectsPlan =
+          endedCourtContext.endedPlayerIds.includes(playerId) ||
+          (endedCourtContext.plan !== null &&
+            [
+              ...endedCourtContext.plan.teamA,
+              ...endedCourtContext.plan.teamB,
+            ].includes(playerId));
+
+        if (affectsPlan) {
+          const nextNameMap = new Map<number, string>();
+          nextPlayers.forEach((p) => nextNameMap.set(p.id, p.name));
+          const replan = revalidateOrReplanEndedCourtMatch(
+            endedCourtContext.plan,
+            endedCourtContext.endedPlayerIds,
+            availableWaiting,
+            {
+              courtNumber: endedCourtContext.courtNumber,
+              preferredType: queueFilter,
+              preferencesMap,
+              matchHistory: confirmedMatchHistory,
+              activeEligiblePoolSize: nextPlayers.filter(
+                (p) => p.status === "WAITING" || p.status === "RESTING"
+              ).length,
+              thresholds: hardBlockThresholds,
+              playerNameMap: nextNameMap,
+            }
+          );
+          const nextNotice = replan.reason
+            ? `${targetPlayer.name} 콕 취소 반영 · ${replan.reason}`
+            : undefined;
+          setEndedCourtContext({
+            ...endedCourtContext,
+            plan: replan.match,
+            notice: nextNotice,
+          });
+          setDraftMatch(replan.match);
+        }
+      } else if (
+        draftMatch &&
+        [...draftMatch.teamA, ...draftMatch.teamB].includes(playerId)
+      ) {
+        setDraftMatch(null);
+      }
 
       setCockToastMessage(
         `${targetPlayer.name}님의 콕 제출이 취소되어 정모 참석예정자 리스트로 원복되었습니다.`
       );
     },
-    [playerMap, reservedPlayerIds]
+    [
+      players,
+      playerMap,
+      reservedPlayerIds,
+      endedCourtContext,
+      confirmedReservedIds,
+      queueFilter,
+      preferencesMap,
+      confirmedMatchHistory,
+      hardBlockThresholds,
+      draftMatch,
+    ]
   );
 
   const handleSubmitAllArrivedCock = useCallback(() => {
@@ -2165,22 +2342,98 @@ function SessionMatchContent() {
       setManualSelectedSlots((prev) =>
         prev.map((id) => (id === playerId ? null : id)) as ManualMatchSlots
       );
-      setPlayers((prev) =>
-        prev.map((p) => {
-          if (p.id !== playerId) return p;
-          return {
-            ...p,
-            status: nextStatus,
-            lastWaitStartedAt:
-              nextStatus === "WAITING" ? Date.now() : p.lastWaitStartedAt,
-            consecutiveGameCount:
-              nextStatus === "RESTING" ? 0 : p.consecutiveGameCount,
-            leftAt: nextStatus === "LEFT" ? nowTime : p.leftAt,
-          };
-        })
-      );
+
+      const nextPlayers = players.map((p) => {
+        if (p.id !== playerId) return p;
+        return {
+          ...p,
+          status: nextStatus,
+          lastWaitStartedAt:
+            nextStatus === "WAITING" ? Date.now() : p.lastWaitStartedAt,
+          consecutiveGameCount:
+            nextStatus === "RESTING" ? 0 : p.consecutiveGameCount,
+          leftAt: nextStatus === "LEFT" ? nowTime : p.leftAt,
+        };
+      });
+      setPlayers(nextPlayers);
+
+      if (endedCourtContext) {
+        const availableWaiting = nextPlayers.filter(
+          (p) => p.status === "WAITING" && !confirmedReservedIds.has(p.id)
+        );
+        const targetPlayer = playerMap.get(playerId);
+        const affectsPlan =
+          nextStatus === "RESTING" || nextStatus === "LEFT"
+            ? endedCourtContext.plan !== null &&
+              [
+                ...endedCourtContext.plan.teamA,
+                ...endedCourtContext.plan.teamB,
+              ].includes(playerId)
+            : nextStatus === "WAITING" && endedCourtContext.plan === null;
+
+        if (affectsPlan) {
+          const nextNameMap = new Map<number, string>();
+          nextPlayers.forEach((p) => nextNameMap.set(p.id, p.name));
+          const replan = revalidateOrReplanEndedCourtMatch(
+            endedCourtContext.plan,
+            endedCourtContext.endedPlayerIds,
+            availableWaiting,
+            {
+              courtNumber: endedCourtContext.courtNumber,
+              preferredType: queueFilter,
+              preferencesMap,
+              matchHistory: confirmedMatchHistory,
+              activeEligiblePoolSize: nextPlayers.filter(
+                (p) => p.status === "WAITING" || p.status === "RESTING"
+              ).length,
+              thresholds: hardBlockThresholds,
+              playerNameMap: nextNameMap,
+            }
+          );
+          const statusVerb = nextStatus === "LEFT" ? "퇴장" : "휴식";
+          const nextNotice =
+            nextStatus === "WAITING"
+              ? `${targetPlayer?.name ?? "선수"} 복귀 반영 · 잠정안이 재구성되었습니다.`
+              : replan.reason
+                ? `${targetPlayer?.name ?? "선수"} ${statusVerb} 반영 · ${replan.reason}`
+                : undefined;
+
+          setEndedCourtContext({
+            ...endedCourtContext,
+            plan: replan.match,
+            notice: nextNotice,
+          });
+          setDraftMatch(replan.match);
+        } else if (
+          (nextStatus === "RESTING" || nextStatus === "LEFT") &&
+          endedCourtContext.endedPlayerIds.includes(playerId) &&
+          targetPlayer
+        ) {
+          const statusVerb = nextStatus === "LEFT" ? "퇴장" : "휴식";
+          setEndedCourtContext({
+            ...endedCourtContext,
+            notice: `${targetPlayer.name} ${statusVerb} 반영 완료 (현재 잠정안 구성 인원 유지)`,
+          });
+        }
+      } else if (
+        draftMatch &&
+        (nextStatus === "RESTING" || nextStatus === "LEFT") &&
+        [...draftMatch.teamA, ...draftMatch.teamB].includes(playerId)
+      ) {
+        setDraftMatch(null);
+      }
     },
-    []
+    [
+      players,
+      endedCourtContext,
+      confirmedReservedIds,
+      playerMap,
+      queueFilter,
+      preferencesMap,
+      confirmedMatchHistory,
+      hardBlockThresholds,
+      draftMatch,
+    ]
   );
 
   // [명세 3번] 최근 동반자 추적 매트릭스 갱신 헬퍼: 경기가 CONFIRMED될 때마다 추가 또는 갱신
@@ -2258,29 +2511,48 @@ function SessionMatchContent() {
     });
   }, []);
 
-  // [명세 7번] 2초 비관적 락(Pessimistic Lock) 충돌 검사 헬퍼
-  const checkPessimisticLockBlocked = useCallback(
-    (targetId?: string) => {
-      if (
-        pessimisticLockedDraftId &&
-        (!targetId || targetId === pessimisticLockedDraftId)
-      ) {
-        alert("방금 자동으로 확정되었습니다. 최신 상태를 불러옵니다");
-        setDraftMatch(null);
-        setSwapTarget(null);
-        return true;
-      }
-      return false;
-    },
-    [pessimisticLockedDraftId]
-  );
-
   const handleAutoMatch = useCallback(() => {
-    if (checkPessimisticLockBlocked(activeDraftMatch?.id)) return;
     const nextStep = activeDraftMatch ? rematchStep + 1 : 0;
 
-    // 1) 선수현황 가용 인원이 4명 이상이면 일반 자동매칭 수행
-    if (unassignedWaitingPool.length >= 4) {
+    // 1) 직전 종료 코트의 휴식 반영 잠정안 상태라면 해당 코트 인원과 대기 인원 혼합으로 다음 조합 생성
+    if (endedCourtContext) {
+      const endedSet = new Set(endedCourtContext.endedPlayerIds);
+      const waitingOnly = unassignedWaitingPool.filter(
+        (p) => !endedSet.has(p.id)
+      );
+      const endedCourtPool = unassignedWaitingPool.filter((p) =>
+        endedSet.has(p.id)
+      );
+      const mixedNext = generateConditionalCourtMixPlan(
+        waitingOnly,
+        endedCourtPool,
+        {
+          courtNumber: endedCourtContext.courtNumber,
+          preferredType: queueFilter,
+          preferencesMap,
+          stepIndex: nextStep,
+          matchHistory: confirmedMatchHistory,
+          activeEligiblePoolSize,
+          thresholds: hardBlockThresholds,
+          preferMix: true,
+          endedCourtSourceIds: endedSet,
+        }
+      );
+      if (mixedNext) {
+        appendDecisionLog(mixedNext.decisionLog);
+        setRematchStep(nextStep);
+        setDismissedAutoReservationSig(null);
+        setEndedCourtContext({
+          ...endedCourtContext,
+          plan: mixedNext,
+        });
+        setDraftMatch(mixedNext);
+        return;
+      }
+    }
+
+    // 2) 빈 코트가 있고 대기 인원이 4명 이상이면 코트 종료를 기다리지 않고 일반 자동매칭 수행
+    if (hasEmptyActiveCourt && unassignedWaitingPool.length >= 4) {
       const generated = generateAutoMatchDraft(
         unassignedWaitingPool,
         queueFilter,
@@ -2301,42 +2573,86 @@ function SessionMatchContent() {
       return;
     }
 
-    // 2) 선수현황이 3인 이하이고 코트에 투입된 인원이 있으면 '예약매칭' 수행
+    // 3) 모든 코트가 진행 중이거나 대기 인원이 4명 미만이면 코트 투입 순번 기반 조건부 혼합 잠정안 생성
     if (
-      activeCourtMatches.length > 0 &&
+      orderedActiveCourtMatches.length > 0 &&
       unassignedWaitingPool.length + courtOrderedPlayers.length >= 4
     ) {
-      const reservedGenerated = generateReservationMatchDraft(
+      const targetCourtIndex =
+        selectedPlanCourtNumber !== null
+          ? orderedActiveCourtMatches.findIndex(
+              (m) => m.courtNumber === selectedPlanCourtNumber
+            )
+          : 0;
+      const resolvedIndex = targetCourtIndex >= 0 ? targetCourtIndex : 0;
+      const targetCourt = orderedActiveCourtMatches[resolvedIndex];
+      const courtPool = targetCourt
+        ? [...targetCourt.teamA, ...targetCourt.teamB]
+            .filter((pid) => !confirmedReservedIds.has(pid))
+            .map((pid) => playerMap.get(pid))
+            .filter((p): p is SessionPlayer => p !== undefined)
+        : courtOrderedPlayers;
+
+      const conditionalPlan = generateConditionalCourtMixPlan(
         unassignedWaitingPool,
-        courtOrderedPlayers,
+        courtPool,
+        {
+          courtNumber: targetCourt?.courtNumber,
+          courtRank: resolvedIndex + 1,
+          preferredType: queueFilter,
+          preferencesMap,
+          stepIndex: nextStep,
+          matchHistory: confirmedMatchHistory,
+          activeEligiblePoolSize,
+          thresholds: hardBlockThresholds,
+          preferMix: true,
+        }
+      );
+      if (!conditionalPlan) {
+        alert("예약매칭 가능한 4인 조합을 구성할 수 없습니다.");
+        return;
+      }
+      appendDecisionLog(conditionalPlan.decisionLog);
+      setRematchStep(nextStep);
+      setDismissedAutoReservationSig(null);
+      setDraftMatch(conditionalPlan);
+      return;
+    }
+
+    // 4) 코트에 진행 중인 경기가 없고 대기자만 4명 이상인 경우 일반 자동매칭
+    if (unassignedWaitingPool.length >= 4) {
+      const generated = generateAutoMatchDraft(
+        unassignedWaitingPool,
         queueFilter,
         preferencesMap,
         nextStep,
-        undefined,
         confirmedMatchHistory,
         activeEligiblePoolSize,
         hardBlockThresholds
       );
-      if (!reservedGenerated) {
-        alert("예약매칭 가능한 4인 조합을 구성할 수 없습니다.");
+      if (generated) {
+        appendDecisionLog(generated.decisionLog);
+        setRematchStep(nextStep);
+        setDismissedAutoReservationSig(null);
+        setDraftMatch(generated);
         return;
       }
-      setRematchStep(nextStep);
-      setDismissedAutoReservationSig(null);
-      setDraftMatch(reservedGenerated);
-      return;
     }
 
     alert(
-      `자동매칭을 위해서는 최소 4명의 선수(대기 인원 + 코트 진행 인원)가 필요합니다.`
+      "자동매칭을 위해서는 최소 4명의 선수(대기 인원 + 코트 진행 인원)가 필요합니다."
     );
   }, [
-    checkPessimisticLockBlocked,
     activeDraftMatch,
     rematchStep,
+    endedCourtContext,
+    hasEmptyActiveCourt,
     unassignedWaitingPool,
-    activeCourtMatches.length,
+    orderedActiveCourtMatches,
     courtOrderedPlayers,
+    selectedPlanCourtNumber,
+    confirmedReservedIds,
+    playerMap,
     queueFilter,
     preferencesMap,
     confirmedMatchHistory,
@@ -2345,32 +2661,87 @@ function SessionMatchContent() {
     appendDecisionLog,
   ]);
 
-  // '멤버 바꾸기' 버튼 클릭 시: 일반 매칭이면 대기 풀에서, 예약매칭(또는 대기 3인 이하)이면 대기인원 + 선투입 코트 인원 풀에서 ELO 기반 재매칭
+  // '멤버 바꾸기' 버튼 클릭 시: 종료 코트 잠정안 / 조건부 혼합 잠정안 / 일반 대기 풀에 맞춰 다음 ELO 조합 생성
   const handleRematchDraftByElo = useCallback(() => {
     if (!activeDraftMatch) return;
-    if (checkPessimisticLockBlocked(activeDraftMatch.id)) return;
 
     const nextStep = rematchStep + 1;
 
-    if (
-      activeDraftMatch.isReservedMatch ||
-      (unassignedWaitingPool.length <= 3 && activeCourtMatches.length > 0)
-    ) {
-      const rematchedReserved = generateReservationMatchDraft(
-        unassignedWaitingPool,
-        courtOrderedPlayers,
-        queueFilter,
-        preferencesMap,
-        nextStep,
-        activeDraftMatch.id,
-        confirmedMatchHistory,
-        activeEligiblePoolSize,
-        hardBlockThresholds
+    if (endedCourtContext) {
+      const endedSet = new Set(endedCourtContext.endedPlayerIds);
+      const waitingOnly = unassignedWaitingPool.filter(
+        (p) => !endedSet.has(p.id)
       );
-      if (!rematchedReserved) return;
+      const endedCourtPool = unassignedWaitingPool.filter((p) =>
+        endedSet.has(p.id)
+      );
+      const rematchedEnded = generateConditionalCourtMixPlan(
+        waitingOnly,
+        endedCourtPool,
+        {
+          courtNumber: endedCourtContext.courtNumber,
+          preferredType: queueFilter,
+          preferencesMap,
+          stepIndex: nextStep,
+          existingId: activeDraftMatch.id,
+          matchHistory: confirmedMatchHistory,
+          activeEligiblePoolSize,
+          thresholds: hardBlockThresholds,
+          preferMix: true,
+          endedCourtSourceIds: endedSet,
+        }
+      );
+      if (!rematchedEnded) return;
+      appendDecisionLog(rematchedEnded.decisionLog);
+      setRematchStep(nextStep);
+      setEndedCourtContext({
+        ...endedCourtContext,
+        plan: rematchedEnded,
+        notice: undefined,
+      });
+      setDraftMatch(rematchedEnded);
+      return;
+    }
+
+    if (activeDraftMatch.isReservedMatch || isConditionalMixMode) {
+      const targetCourtNum =
+        activeDraftMatch.sourceCourtNumber ?? selectedPlanCourtNumber;
+      const targetIndex =
+        targetCourtNum !== null && targetCourtNum !== undefined
+          ? orderedActiveCourtMatches.findIndex(
+              (m) => m.courtNumber === targetCourtNum
+            )
+          : 0;
+      const resolvedIndex = targetIndex >= 0 ? targetIndex : 0;
+      const targetCourt = orderedActiveCourtMatches[resolvedIndex];
+      const courtPool = targetCourt
+        ? [...targetCourt.teamA, ...targetCourt.teamB]
+            .filter((pid) => !confirmedReservedIds.has(pid))
+            .map((pid) => playerMap.get(pid))
+            .filter((p): p is SessionPlayer => p !== undefined)
+        : courtOrderedPlayers;
+
+      const rematchedConditional = generateConditionalCourtMixPlan(
+        unassignedWaitingPool,
+        courtPool,
+        {
+          courtNumber: targetCourt?.courtNumber ?? activeDraftMatch.sourceCourtNumber,
+          courtRank: resolvedIndex + 1,
+          preferredType: queueFilter,
+          preferencesMap,
+          stepIndex: nextStep,
+          existingId: activeDraftMatch.id,
+          matchHistory: confirmedMatchHistory,
+          activeEligiblePoolSize,
+          thresholds: hardBlockThresholds,
+          preferMix: true,
+        }
+      );
+      if (!rematchedConditional) return;
+      appendDecisionLog(rematchedConditional.decisionLog);
       setRematchStep(nextStep);
       setDismissedAutoReservationSig(null);
-      setDraftMatch(rematchedReserved);
+      setDraftMatch(rematchedConditional);
       return;
     }
 
@@ -2395,10 +2766,14 @@ function SessionMatchContent() {
     setDraftMatch(rematched);
   }, [
     activeDraftMatch,
-    checkPessimisticLockBlocked,
     rematchStep,
+    endedCourtContext,
+    isConditionalMixMode,
+    selectedPlanCourtNumber,
+    orderedActiveCourtMatches,
+    confirmedReservedIds,
+    playerMap,
     unassignedWaitingPool,
-    activeCourtMatches.length,
     courtOrderedPlayers,
     queueFilter,
     preferencesMap,
@@ -2415,10 +2790,6 @@ function SessionMatchContent() {
       if (!targetMatch) return;
 
       const otherReservedIds = new Set<number>();
-      if (activeDraftMatch) {
-        activeDraftMatch.teamA.forEach((id) => otherReservedIds.add(id));
-        activeDraftMatch.teamB.forEach((id) => otherReservedIds.add(id));
-      }
       waitingMatches.forEach((m) => {
         if (m.id === targetMatchId) return;
         m.teamA.forEach((id) => otherReservedIds.add(id));
@@ -2438,7 +2809,7 @@ function SessionMatchContent() {
 
       if (targetMatch.isReservedMatch || waitingPoolForTarget.length < 4) {
         const courtPoolForTarget: SessionPlayer[] = [];
-        activeCourtMatches.forEach((m) => {
+        orderedActiveCourtMatches.forEach((m) => {
           [...m.teamA, ...m.teamB].forEach((pid) => {
             if (otherReservedIds.has(pid)) return;
             const p = playerMap.get(pid);
@@ -2446,16 +2817,21 @@ function SessionMatchContent() {
           });
         });
 
-        const rematchedReserved = generateReservationMatchDraft(
+        const rematchedReserved = generateConditionalCourtMixPlan(
           waitingPoolForTarget,
           courtPoolForTarget,
-          queueFilter,
-          preferencesMap,
-          nextStep,
-          targetMatch.id,
-          historyExcludingTarget,
-          activeEligiblePoolSize,
-          hardBlockThresholds
+          {
+            courtNumber: targetMatch.sourceCourtNumber,
+            courtRank: targetMatch.sourceCourtRank,
+            preferredType: queueFilter,
+            preferencesMap,
+            stepIndex: nextStep,
+            existingId: targetMatch.id,
+            matchHistory: historyExcludingTarget,
+            activeEligiblePoolSize,
+            thresholds: hardBlockThresholds,
+            preferMix: true,
+          }
         );
         if (!rematchedReserved) return;
 
@@ -2498,11 +2874,10 @@ function SessionMatchContent() {
     },
     [
       waitingMatches,
-      activeDraftMatch,
       players,
       confirmedMatchHistory,
       rematchStep,
-      activeCourtMatches,
+      orderedActiveCourtMatches,
       playerMap,
       queueFilter,
       preferencesMap,
@@ -2612,108 +2987,92 @@ function SessionMatchContent() {
     if (queueFilter !== "ALL" && queueFilter !== newMatch.matchType) {
       setQueueFilter("ALL");
     }
+    const manualSet = new Set([...newMatch.teamA, ...newMatch.teamB]);
+    if (
+      endedCourtContext?.plan &&
+      [...endedCourtContext.plan.teamA, ...endedCourtContext.plan.teamB].some(
+        (id) => manualSet.has(id)
+      )
+    ) {
+      setEndedCourtContext(null);
+      setDraftMatch(null);
+    }
   }, [
     resolvedManualSlots,
     playerMap,
     confirmedMatchHistory,
     upsertConfirmedHistory,
     queueFilter,
+    endedCourtContext,
   ]);
 
-  const handleConfirmDraftToQueue = useCallback(
-    (isAutoConfirmedBySystem = false) => {
-      if (!activeDraftMatch) return;
-      if (
-        !isAutoConfirmedBySystem &&
-        checkPessimisticLockBlocked(activeDraftMatch.id)
-      ) {
-        return;
-      }
-      const nowTime = new Date().toLocaleTimeString("ko-KR", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
-      const confirmedMatch: MatchGame = {
-        ...activeDraftMatch,
-        status: "CONFIRMED",
-        autoConfirmed: isAutoConfirmedBySystem,
-        autoConfirmedAt: isAutoConfirmedBySystem ? nowTime : undefined,
-      };
-      appendDecisionLog(confirmedMatch.decisionLog);
-      setWaitingMatches((prev) => [...prev, confirmedMatch]);
-      if (queueFilter !== "ALL" && queueFilter !== confirmedMatch.matchType) {
-        setQueueFilter("ALL");
-      }
-      upsertConfirmedHistory(confirmedMatch, isAutoConfirmedBySystem);
-      setDraftMatch(null);
-      setDismissedAutoReservationSig(currentReservationStateSig);
-    },
-    [
-      activeDraftMatch,
-      checkPessimisticLockBlocked,
-      appendDecisionLog,
-      queueFilter,
-      currentReservationStateSig,
-      upsertConfirmedHistory,
-    ]
-  );
+  const handleConfirmDraftToQueue = useCallback(() => {
+    if (!activeDraftMatch) return;
 
-  // [명세 7번] 운영진 공백(status !== IN_GAME 운영진 0명) 상태에서
-  // 신뢰도 기준(isAutoConfirmEligible === true: groupSpread <= 100 && avoidConflicts === 0)을 만족하는 DRAFT 제안에 한해
-  // 45초 경과 후 2초의 비관적 락(Pessimistic Lock)을 걸고 자동으로 CONFIRMED 상태로 승격
-  useEffect(() => {
-    if (
-      !isAdminVacuumDetected ||
-      !activeDraftMatch ||
-      !activeDraftMatch.isAutoConfirmEligible
-    ) {
+    // 실제 코트 종료 + 휴식/퇴장 반영 전(IN_GAME 선수 포함 상태)에는 대기현황 확정 차단
+    const draftIds = [...activeDraftMatch.teamA, ...activeDraftMatch.teamB];
+    const inGameNames = draftIds
+      .map((id) => playerMap.get(id))
+      .filter(
+        (p): p is SessionPlayer => p !== undefined && p.status === "IN_GAME"
+      )
+      .map((p) => p.name);
+
+    if (inGameNames.length > 0) {
+      alert(
+        `코트에서 경기 중인 선수(${inGameNames.join(
+          ", "
+        )})가 포함되어 있습니다.\n해당 코트 경기를 먼저 종료하고 선수현황에서 휴식·퇴장을 반영한 뒤 확정해주세요.`
+      );
       return;
     }
 
-    const targetDraftId = activeDraftMatch.id;
-    let lockTimeoutId: number | undefined;
+    const unavailableNames = draftIds
+      .map((id) => playerMap.get(id))
+      .filter((p) => !p || p.status !== "WAITING")
+      .map((p) => p?.name ?? "알 수 없음");
 
-    const timer = window.setInterval(() => {
-      setAutoConfirmTimerState((prev) => {
-        if (prev.draftId !== targetDraftId) {
-          return { draftId: targetDraftId, remainingSec: 44 };
-        }
-        if (prev.remainingSec <= 1) {
-          window.clearInterval(timer);
-          // 자동 승인 처리가 시작되는 순간 2초간 비관적 락 설정
-          setPessimisticLockedDraftId(targetDraftId);
-          lockTimeoutId = window.setTimeout(() => {
-            handleConfirmDraftToQueue(true);
-            setPessimisticLockedDraftId(null);
-          }, 2000);
-          return { draftId: targetDraftId, remainingSec: 0 };
-        }
-        return { draftId: targetDraftId, remainingSec: prev.remainingSec - 1 };
-      });
-    }, 1000);
+    if (unavailableNames.length > 0) {
+      alert(
+        `대기 상태가 아닌 인원(${unavailableNames.join(
+          ", "
+        )})이 포함되어 있어 확정할 수 없습니다.`
+      );
+      return;
+    }
 
-    return () => {
-      window.clearInterval(timer);
-      if (lockTimeoutId !== undefined) {
-        window.clearTimeout(lockTimeoutId);
-      }
+    const confirmedMatch: MatchGame = {
+      ...activeDraftMatch,
+      status: "CONFIRMED",
+      autoConfirmed: false,
+      autoConfirmedAt: undefined,
     };
+    appendDecisionLog(confirmedMatch.decisionLog);
+    setWaitingMatches((prev) => [...prev, confirmedMatch]);
+    if (queueFilter !== "ALL" && queueFilter !== confirmedMatch.matchType) {
+      setQueueFilter("ALL");
+    }
+    upsertConfirmedHistory(confirmedMatch, false);
+
+    const confirmedSet = new Set(draftIds);
+    setManualSelectedSlots((prev) =>
+      prev.map((id) => (id !== null && confirmedSet.has(id) ? null : id)) as ManualMatchSlots
+    );
+    setDraftMatch(null);
+    setEndedCourtContext(null);
+    setSelectedPlanCourtNumber(null);
+    setDismissedAutoReservationSig(null);
   }, [
-    isAdminVacuumDetected,
     activeDraftMatch,
-    handleConfirmDraftToQueue,
+    playerMap,
+    appendDecisionLog,
+    queueFilter,
+    upsertConfirmedHistory,
   ]);
 
   const handleReplaceMember = useCallback(
     (newPlayerId: number) => {
       if (!swapTarget) return;
-      if (
-        swapTarget.isDraft &&
-        checkPessimisticLockBlocked(swapTarget.matchId)
-      ) {
-        return;
-      }
       const newPlayer = playerMap.get(newPlayerId);
       if (!newPlayer) return;
 
@@ -2780,7 +3139,15 @@ function SessionMatchContent() {
       };
 
       if (swapTarget.isDraft && activeDraftMatch) {
-        setDraftMatch(updateMatchPlayers(activeDraftMatch));
+        const updatedDraft = updateMatchPlayers(activeDraftMatch);
+        setDraftMatch(updatedDraft);
+        if (endedCourtContext) {
+          setEndedCourtContext({
+            ...endedCourtContext,
+            plan: updatedDraft,
+            notice: undefined,
+          });
+        }
       } else {
         setWaitingMatches((prev) =>
           prev.map((m) => {
@@ -2796,9 +3163,9 @@ function SessionMatchContent() {
     },
     [
       swapTarget,
-      checkPessimisticLockBlocked,
       playerMap,
       activeDraftMatch,
+      endedCourtContext,
       confirmedMatchHistory,
       upsertConfirmedHistory,
     ]
@@ -2866,20 +3233,26 @@ function SessionMatchContent() {
 
       setWaitingMatches((prev) => prev.filter((m) => m.id !== matchId));
       setActiveCourtMatches((prev) => [...prev, inProgressMatch]);
-      setCourtAssignmentMap((prev) => ({
-        ...prev,
-        [availableCourt.courtNumber]: {
-          currentMatchId: inProgressMatch.id,
-          assignedOrder: activeCourtMatches.length + 1,
-        },
-      }));
+      setCourtAssignmentMap((prev) => {
+        const maxOrder = Object.values(prev).reduce(
+          (max, entry) => (entry.assignedOrder > max ? entry.assignedOrder : max),
+          0
+        );
+        return {
+          ...prev,
+          [availableCourt.courtNumber]: {
+            currentMatchId: inProgressMatch.id,
+            assignedOrder: maxOrder + 1,
+          },
+        };
+      });
       setPlayers((prev) =>
         prev.map((p) =>
           assignedIds.has(p.id) ? { ...p, status: "IN_GAME" } : p
         )
       );
     },
-    [waitingMatches, courts, activeCourtMatches.length, playerMap]
+    [waitingMatches, courts, playerMap]
   );
 
   const handleUnassignCourtMatch = useCallback(
@@ -2909,11 +3282,35 @@ function SessionMatchContent() {
         { ...match, status: "CONFIRMED", courtNumber: undefined },
         ...prev,
       ]);
+      if (
+        match.courtNumber !== undefined &&
+        draftMatch?.sourceCourtNumber === match.courtNumber
+      ) {
+        setDraftMatch(null);
+      }
+      if (
+        match.courtNumber !== undefined &&
+        selectedPlanCourtNumber === match.courtNumber
+      ) {
+        setSelectedPlanCourtNumber(null);
+      }
+      if (
+        match.courtNumber !== undefined &&
+        endedCourtContext?.courtNumber === match.courtNumber
+      ) {
+        setEndedCourtContext(null);
+      }
       if (queueFilter !== "ALL" && queueFilter !== match.matchType) {
         setQueueFilter("ALL");
       }
     },
-    [activeCourtMatches, queueFilter]
+    [
+      activeCourtMatches,
+      queueFilter,
+      draftMatch,
+      selectedPlanCourtNumber,
+      endedCourtContext,
+    ]
   );
 
   const syncMemberElosToStorageAndDb = useCallback(
@@ -2999,34 +3396,33 @@ function SessionMatchContent() {
         }
       }
 
-      setPlayers((prev) =>
-        prev.map((p) => {
-          if (participantIds.has(p.id)) {
-            const isTeamA = teamAIds.has(p.id);
-            const eloDelta = isTeamA ? deltaA : deltaB;
-            const won =
-              winningTeam !== null &&
-              ((isTeamA && winningTeam === "A") ||
-                (!isTeamA && winningTeam === "B"));
-            const lost =
-              winningTeam !== null &&
-              ((isTeamA && winningTeam === "B") ||
-                (!isTeamA && winningTeam === "A"));
+      const nextPlayers: SessionPlayer[] = players.map((p) => {
+        if (participantIds.has(p.id)) {
+          const isTeamA = teamAIds.has(p.id);
+          const eloDelta = isTeamA ? deltaA : deltaB;
+          const won =
+            winningTeam !== null &&
+            ((isTeamA && winningTeam === "A") ||
+              (!isTeamA && winningTeam === "B"));
+          const lost =
+            winningTeam !== null &&
+            ((isTeamA && winningTeam === "B") ||
+              (!isTeamA && winningTeam === "A"));
 
-            return {
-              ...p,
-              status: "WAITING",
-              eloScore: Math.max(MIN_ELO_SCORE, p.eloScore + eloDelta),
-              totalGameCount: p.totalGameCount + 1,
-              consecutiveGameCount: p.consecutiveGameCount + 1,
-              wins: won ? p.wins + 1 : p.wins,
-              losses: lost ? p.losses + 1 : p.losses,
-              lastWaitStartedAt: nowTs,
-            };
-          }
-          return p;
-        })
-      );
+          return {
+            ...p,
+            status: "WAITING",
+            eloScore: Math.max(MIN_ELO_SCORE, p.eloScore + eloDelta),
+            totalGameCount: p.totalGameCount + 1,
+            consecutiveGameCount: p.consecutiveGameCount + 1,
+            wins: won ? p.wins + 1 : p.wins,
+            losses: lost ? p.losses + 1 : p.losses,
+            lastWaitStartedAt: nowTs,
+          };
+        }
+        return p;
+      });
+      setPlayers(nextPlayers);
 
       setActiveCourtMatches((prev) => prev.filter((m) => m.id !== matchId));
       setCourtAssignmentMap((prev) => {
@@ -3039,8 +3435,98 @@ function SessionMatchContent() {
         }
         return next;
       });
+
+      const endedPlayerIds = [...match.teamA, ...match.teamB];
+      const nextPlayerById = new Map(nextPlayers.map((p) => [p.id, p]));
+      const hasValidUnconfirmedEndedPlan = Boolean(
+        endedCourtContext?.plan &&
+          [
+            ...endedCourtContext.plan.teamA,
+            ...endedCourtContext.plan.teamB,
+          ].every((pid) => {
+            if (confirmedReservedIds.has(pid)) return false;
+            return nextPlayerById.get(pid)?.status === "WAITING";
+          })
+      );
+
+      if (hasValidUnconfirmedEndedPlan && endedCourtContext) {
+        setEndedCourtContext({
+          ...endedCourtContext,
+          endedPlayerIds: Array.from(
+            new Set([...endedCourtContext.endedPlayerIds, ...endedPlayerIds])
+          ),
+        });
+      } else if (waitingMatches.length === 0) {
+        const preparedPlan =
+          (draftMatch &&
+          match.courtNumber !== undefined &&
+          draftMatch.sourceCourtNumber === match.courtNumber
+            ? draftMatch
+            : null) ??
+          conditionalCourtPlans.find(
+            (p) => p.sourceCourtNumber === match.courtNumber
+          ) ??
+          null;
+
+        if (preparedPlan) {
+          const availableWaiting = nextPlayers.filter(
+            (p) => p.status === "WAITING" && !confirmedReservedIds.has(p.id)
+          );
+          const nextNameMap = new Map<number, string>();
+          nextPlayers.forEach((p) => nextNameMap.set(p.id, p.name));
+          const nextEligibleSize = nextPlayers.filter(
+            (p) => p.status === "WAITING" || p.status === "RESTING"
+          ).length;
+
+          const replan = revalidateOrReplanEndedCourtMatch(
+            preparedPlan,
+            endedPlayerIds,
+            availableWaiting,
+            {
+              courtNumber: match.courtNumber,
+              courtRank: courtEntryRankMap.get(match.id),
+              preferredType: queueFilter,
+              preferencesMap,
+              matchHistory: confirmedMatchHistory,
+              activeEligiblePoolSize: nextEligibleSize,
+              thresholds: hardBlockThresholds,
+              playerNameMap: nextNameMap,
+            }
+          );
+
+          const courtLabel = match.courtNumber
+            ? `${match.courtNumber}번 코트`
+            : "코트";
+          setEndedCourtContext({
+            courtNumber: match.courtNumber ?? 0,
+            endedPlayerIds,
+            plan: replan.match,
+            notice:
+              replan.reason ??
+              `${courtLabel} 종료 완료 · 선수현황에서 휴식·퇴장을 먼저 반영한 뒤 확정하세요`,
+          });
+          setDraftMatch(replan.match);
+          setSelectedPlanCourtNumber(null);
+          setDismissedAutoReservationSig(null);
+        }
+      }
     },
-    [activeCourtMatches, playerMap, syncMemberElosToStorageAndDb]
+    [
+      activeCourtMatches,
+      playerMap,
+      players,
+      syncMemberElosToStorageAndDb,
+      endedCourtContext,
+      confirmedReservedIds,
+      waitingMatches.length,
+      draftMatch,
+      conditionalCourtPlans,
+      courtEntryRankMap,
+      queueFilter,
+      preferencesMap,
+      confirmedMatchHistory,
+      hardBlockThresholds,
+    ]
   );
 
   const handleToggleCourtActive = useCallback(
@@ -3287,7 +3773,7 @@ function SessionMatchContent() {
             }`}
         >
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            <span className="truncate font-bold">{p.name}</span>
+            <span className="max-w-full truncate font-bold">{p.name}</span>
             <span className="shrink-0 whitespace-nowrap rounded bg-black/35 px-1.5 py-0.5 text-xs font-semibold">
               {gradeLabel}
             </span>
@@ -3332,7 +3818,6 @@ function SessionMatchContent() {
             <button
               type="button"
               onClick={() => {
-                if (isDraft && checkPessimisticLockBlocked(matchId)) return;
                 setSwapTarget({ matchId, isDraft, oldPlayerId: pid });
               }}
               className="shrink-0 whitespace-nowrap rounded bg-zinc-900/70 px-2 py-0.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
@@ -3473,13 +3958,13 @@ function SessionMatchContent() {
 
       {/* 콕 제출 즉시 알림 배너 */}
       {cockToastMessage && (
-        <div className="mx-auto max-w-[1600px] px-4 pt-3 sm:px-6">
-          <div className="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2.5 text-xs font-medium text-emerald-200 sm:text-sm">
-            <span>✅ {cockToastMessage}</span>
+        <div className="mx-auto max-w-[1600px] px-3 pt-3 sm:px-5 lg:px-6 2xl:max-w-[1800px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-medium text-emerald-200 sm:px-4 sm:text-sm">
+            <span className="min-w-0 break-words">✅ {cockToastMessage}</span>
             <button
               type="button"
               onClick={() => setCockToastMessage(null)}
-              className="ml-4 text-xs text-emerald-300 hover:underline"
+              className="shrink-0 whitespace-nowrap text-xs font-semibold text-emerald-300 hover:underline"
             >
               닫기
             </button>
@@ -3487,47 +3972,30 @@ function SessionMatchContent() {
         </div>
       )}
 
-      {/* [명세 7번] 운영진 공백(status !== IN_GAME 운영진 0명) 시 자동 노출되는 경고 배너 */}
+      {/* 코트 밖 가용 운영진 0명 시 안내 배너 */}
       {isAdminVacuumDetected && (
-        <div className="mx-auto max-w-[1600px] px-4 pt-3 sm:px-6">
+        <div className="mx-auto max-w-[1600px] px-3 pt-3 sm:px-5 lg:px-6 2xl:max-w-[1800px]">
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/50 bg-amber-500/15 px-4 py-3 text-xs text-amber-100 sm:text-sm"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/50 bg-amber-500/15 px-3.5 py-3 text-xs text-amber-100 sm:px-4 sm:text-sm"
           >
             <div className="space-y-0.5">
               <p className="font-extrabold text-amber-300">
-                ⚠️ 현재 매칭을 확인할 수 있는 운영진이 없습니다 (코트 밖 가용 운영진 0명)
+                ⚠️ 현재 코트 밖에 매칭을 확인할 수 있는 운영진이 없습니다 (가용 운영진 0명)
               </p>
               <p className="text-xs text-amber-200/90 sm:text-sm">
-                자동 승인(Auto-Confirm) 모드가 가동 중입니다. 신뢰도 기준(4인 실력 편차 100점 이내 · 직전 1~2경기 재회 0건 · 희망 파트너 미분리)을 만족하는 매칭 제안(DRAFT)에 한해 45초 경과 후 자동으로 확정(CONFIRMED) 상태로 승격됩니다.
+                코트 경기 종료 후 선수현황에서 휴식·퇴장을 먼저 반영한 뒤 운영진이 직접 대기현황으로 확정해주세요.
               </p>
             </div>
-            {activeDraftMatch && (
-              <div className="shrink-0">
-                {activeDraftMatch.isAutoConfirmEligible ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-zinc-950">
-                    ⏱️ 자동 승인 대기 중 (
-                    {autoConfirmTimerState.draftId === activeDraftMatch.id
-                      ? autoConfirmTimerState.remainingSec
-                      : 45}
-                    초 후 자동 확정)
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-bold text-rose-200">
-                    ⏸️ 자동 승인 제외 (운영진 복귀 확인 대기)
-                  </span>
-                )}
-              </div>
-            )}
           </div>
         </div>
       )}
 
       {orphanedStatusPlayers.length > 0 && (
-        <div className="mx-auto max-w-[1600px] px-4 pt-3 sm:px-6">
+        <div className="mx-auto max-w-[1600px] px-3 pt-3 sm:px-5 lg:px-6 2xl:max-w-[1800px]">
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-3 text-xs text-rose-100 sm:text-sm"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-500/15 px-3.5 py-3 text-xs text-rose-100 sm:px-4 sm:text-sm"
           >
             <div className="space-y-0.5">
               <p className="font-extrabold text-rose-300">
@@ -3729,7 +4197,7 @@ function SessionMatchContent() {
                           : "border-zinc-800 bg-zinc-900/50"
                       }`}
                   >
-                    <div className="mb-2 flex items-center justify-between">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-sm font-bold text-white">
                           {court.courtNumber}번 코트
@@ -3896,7 +4364,7 @@ function SessionMatchContent() {
                         key={m.id}
                         className="rounded-lg border border-amber-400/30 bg-zinc-900/90 p-2.5 text-xs"
                       >
-                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
                           <span className="font-bold text-amber-300">
                             {m.courtNumber ? `${m.courtNumber}번 코트` : "코트 미지정"} ·{" "}
                             {MATCH_TYPE_LABEL[m.matchType]}
@@ -3946,9 +4414,13 @@ function SessionMatchContent() {
                   >
                     3. 대기현황 · 게임 투입 예정 ({waitingMatches.length}팀)
                   </h2>
-                  {isReservationModeActive && (
-                    <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-300 ring-1 ring-amber-400/40">
-                      📌 예약매칭 자동 활성화됨 (대기 3인 이하)
+                  {(endedCourtContext?.plan || isConditionalMixMode) && (
+                    <span className="max-w-full break-keep rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold leading-snug text-amber-300 ring-1 ring-amber-400/40 sm:whitespace-nowrap">
+                      {endedCourtContext?.plan
+                        ? `📌 ${endedCourtContext.courtNumber ? `${endedCourtContext.courtNumber}번 코트 ` : ""}종료 후 잠정안 (휴식 반영 후 확정)`
+                        : hasEmptyActiveCourt
+                          ? "📌 예약매칭 자동 활성화됨 (대기 3인 이하)"
+                          : "📌 예약매칭 자동 활성화됨 (코트 전원 진행중·혼합 잠정)"}
                     </span>
                   )}
                   <span className="rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs font-semibold text-zinc-300">
@@ -3961,9 +4433,11 @@ function SessionMatchContent() {
                   </span>
                 </div>
                 <p className="text-sm text-zinc-400">
-                  {isReservationModeActive
-                    ? "선수현황 대기 인원(3인 이하)과 선투입 코트 인원을 혼합해 예약매칭이 자동 구성됩니다"
-                    : "코트 투입 전까지 멤버 교체가 가능합니다"}
+                  {endedCourtContext?.plan
+                    ? "방금 종료된 코트 인원을 포함한 잠정안입니다. 선수현황에서 휴식·퇴장을 먼저 반영한 뒤 [예약매칭 대기현황 확정]을 눌러주세요."
+                    : isConditionalMixMode
+                      ? "빈 코트가 없거나 대기 3인 이하인 상태로, 코트 투입 순번별 혼합 잠정안을 미리 계산합니다."
+                      : "코트 투입 전까지 멤버 교체가 가능합니다"}
                 </p>
               </div>
 
@@ -3997,19 +4471,45 @@ function SessionMatchContent() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="font-extrabold text-amber-200">
-                      🤖 운영진 공백 중 시스템이 자동 승인(Auto-Confirm)한 매칭{" "}
+                      🤖 이전 자동 승인 기록 매칭{" "}
                       {waitingMatches.filter((m) => m.autoConfirmed).length}건
                     </p>
                     <p className="mt-0.5 text-xs text-amber-200/80">
-                      신뢰도 기준(실력 편차 100점 이내 · 직전 1~2경기 재회 0건 · 희망 파트너 미분리)을 통과해 45초 경과 후 자동 확정된 목록입니다. 복귀한 운영진은 필요 시 사후 재조정(멤버 바꾸기)하거나 승인 취소할 수 있습니다.
+                      필요 시 사후 재조정(멤버 바꾸기)하거나 승인 취소할 수 있습니다.
                     </p>
                   </div>
                 </div>
               </div>
             )}
 
-            {/* 자동매칭 / 예약매칭 제안 카드(Draft) - 모임장·운영진 또는 운영진 공백 시 자동 승인 대기 중 노출 */}
-            {(isAdmin || isAdminVacuumDetected) &&
+            {/* 종료 코트 잠정안 변경·보류 안내 배너 (부분 교체 / 재탐색 / 인원 부족 시 표시) */}
+            {isAdmin && endedCourtContext?.notice && (
+              <div
+                className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${endedCourtContext.plan
+                    ? "border-emerald-400/40 bg-emerald-500/10 text-emerald-200"
+                    : "border-rose-400/45 bg-rose-500/15 text-rose-200"
+                  }`}
+              >
+                <span className="font-semibold">
+                  {endedCourtContext.plan ? "📌" : "⚠️"}{" "}
+                  {endedCourtContext.notice}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEndedCourtContext((prev) =>
+                      prev ? { ...prev, notice: undefined } : null
+                    )
+                  }
+                  className="shrink-0 rounded bg-zinc-900/70 px-2 py-0.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                >
+                  닫기
+                </button>
+              </div>
+            )}
+
+            {/* 자동매칭 / 조건부 예약매칭 제안 카드(Draft) */}
+            {isAdmin &&
               activeDraftMatch &&
               (() => {
                 const isMixed = activeDraftMatch.matchType === "MIXED_DOUBLE";
@@ -4025,6 +4525,17 @@ function SessionMatchContent() {
                 const liveDiff = Math.abs(liveAvgA - liveAvgB);
                 const recentOverlap =
                   activeDraftMatch.recentFiveOverlapCount ?? 0;
+                const inGameNamesInDraft = [
+                  ...activeDraftMatch.teamA,
+                  ...activeDraftMatch.teamB,
+                ]
+                  .map((id) => playerMap.get(id))
+                  .filter(
+                    (p): p is SessionPlayer =>
+                      p !== undefined && p.status === "IN_GAME"
+                  )
+                  .map((p) => p.name);
+                const hasInGameMemberInDraft = inGameNamesInDraft.length > 0;
 
                 return (
                   <div
@@ -4033,11 +4544,51 @@ function SessionMatchContent() {
                         : "border-[#5a9cf8] bg-[#5a9cf8]/10"
                       }`}
                   >
+                    {/* 여러 코트가 진행 중일 때 코트 투입 순번별 잠정안 선택 탭 */}
+                    {!endedCourtContext &&
+                      isReserved &&
+                      conditionalCourtPlans.length > 1 && (
+                        <div className="mb-2.5 flex flex-wrap items-center gap-1.5 border-b border-amber-400/20 pb-2">
+                          <span className="text-[11px] font-bold text-amber-200/80">
+                            코트별 잠정안:
+                          </span>
+                          {conditionalCourtPlans.map((plan) => {
+                            const isSelected =
+                              activeDraftMatch.sourceCourtNumber ===
+                              plan.sourceCourtNumber;
+                            return (
+                              <button
+                                key={plan.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedPlanCourtNumber(
+                                    plan.sourceCourtNumber ?? null
+                                  );
+                                  setDraftMatch(null);
+                                }}
+                                className={`shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-bold transition ${isSelected
+                                    ? "bg-amber-400 text-zinc-950"
+                                    : "border border-zinc-700 bg-zinc-900/80 text-zinc-300 hover:border-amber-400/50 hover:text-amber-200"
+                                  }`}
+                              >
+                                {plan.sourceCourtNumber}번 코트 (
+                                {plan.sourceCourtRank ?? 1}순번) 종료 시
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         {isReserved ? (
-                          <span className="rounded bg-amber-400 px-2 py-0.5 text-xs font-extrabold text-zinc-950">
-                            📌 예약매칭 제안 (Draft)
+                          <span className="max-w-full break-keep rounded bg-amber-400 px-2 py-0.5 text-xs font-extrabold leading-snug text-zinc-950">
+                            📌 예약매칭{" "}
+                            {endedCourtContext
+                              ? "(코트 종료 · 휴식 반영 후 확정)"
+                              : activeDraftMatch.sourceCourtNumber
+                                ? `(${activeDraftMatch.sourceCourtNumber}번 코트 · ${activeDraftMatch.sourceCourtRank ?? 1}순번 잠정)`
+                                : "(잠정안)"}
                           </span>
                         ) : (
                           <span className="rounded bg-[#5a9cf8] px-2 py-0.5 text-xs font-bold text-white">
@@ -4047,6 +4598,11 @@ function SessionMatchContent() {
                         <span className="text-xs font-bold text-zinc-200">
                           {MATCH_TYPE_LABEL[activeDraftMatch.matchType]}
                         </span>
+                        {activeDraftMatch.mixBreakdownLabel && (
+                          <span className="rounded-md bg-sky-500/20 px-2 py-0.5 text-xs font-bold text-sky-200 ring-1 ring-sky-400/35">
+                            {activeDraftMatch.mixBreakdownLabel}
+                          </span>
+                        )}
                         {/* [명세 6번] 운영진용 매칭 다양성 보조 지표: 최근 5경기 내 이 조합과 몇 번 함께 뛰었는지 배지 표시 */}
                         <span
                           className={`rounded-full px-2 py-0.5 text-xs font-bold ${recentOverlap === 0
@@ -4061,6 +4617,16 @@ function SessionMatchContent() {
                         {typeof activeDraftMatch.groupSpread === "number" && (
                           <span className="rounded bg-zinc-900/80 px-2 py-0.5 text-xs font-semibold text-zinc-300">
                             4인 개인편차 {activeDraftMatch.groupSpread}점
+                          </span>
+                        )}
+                        {activeDraftMatch.isCoPlayerHardBlockRelaxed && (
+                          <span className="rounded-md bg-amber-500/25 px-2 py-0.5 text-xs font-bold text-amber-200 ring-1 ring-amber-400/45">
+                            동반자 제한 완화 · 혼합 우선
+                          </span>
+                        )}
+                        {activeDraftMatch.replacementReason && (
+                          <span className="rounded-md bg-indigo-500/25 px-2 py-0.5 text-xs font-bold text-indigo-200 ring-1 ring-indigo-400/45">
+                            🔄 {activeDraftMatch.replacementReason}
                           </span>
                         )}
                         {/* [명세 5번] 예약매칭 조건 완화 시 필수 경고 배지 */}
@@ -4080,39 +4646,6 @@ function SessionMatchContent() {
                           : `팀 ELO 편차 ${liveDiff}점`}
                       </span>
                     </div>
-
-                    {/* [명세 7번] 운영진 공백 시 신뢰도 기준 충족 여부에 따른 자동 승인 상태 표시 */}
-                    {isAdminVacuumDetected && (
-                      <div
-                        className={`mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${activeDraftMatch.isAutoConfirmEligible
-                            ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-200"
-                            : "border-rose-400/45 bg-rose-500/15 text-rose-200"
-                          }`}
-                      >
-                        {activeDraftMatch.isAutoConfirmEligible ? (
-                          <span>
-                            🤖 <strong>자동 승인 신뢰도 기준 충족</strong> (개인
-                            편차 {activeDraftMatch.groupSpread ?? 0}점 ≤ 100점 ·
-                            직전 1~2경기 재회 0건) —{" "}
-                            <strong>
-                              {autoConfirmTimerState.draftId ===
-                                activeDraftMatch.id
-                                ? autoConfirmTimerState.remainingSec
-                                : 45}
-                              초
-                            </strong>{" "}
-                            경과 후 자동으로 CONFIRMED 승격됩니다.
-                          </span>
-                        ) : (
-                          <span>
-                            ⏸️ <strong>자동 승인 제외 대상</strong>:{" "}
-                            {activeDraftMatch.autoConfirmExcludeReason ??
-                              "실력 편차 100점 초과 또는 파트너 조건 검토 필요"}{" "}
-                            (운영진 복귀 후 수동 확인 대기)
-                          </span>
-                        )}
-                      </div>
-                    )}
 
                     <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
                       <div className="space-y-1">
@@ -4150,36 +4683,45 @@ function SessionMatchContent() {
                         <button
                           type="button"
                           onClick={() => {
-                            if (checkPessimisticLockBlocked(activeDraftMatch.id))
-                              return;
                             setDraftMatch(null);
-                            if (isReserved) {
+                            setEndedCourtContext(null);
+                            setSelectedPlanCourtNumber(null);
+                            if (isReserved && !endedCourtContext) {
                               setDismissedAutoReservationSig(
-                                currentReservationStateSig
+                                currentConditionalStateSig
                               );
                             }
                           }}
-                          className="shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+                          className="flex-1 shrink-0 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 sm:flex-initial"
                         >
                           제안 취소
                         </button>
                         <button
                           type="button"
                           onClick={handleRematchDraftByElo}
-                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-400/50 bg-amber-500/20 px-3.5 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35"
+                          className="inline-flex flex-1 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-amber-400/50 bg-amber-500/20 px-3.5 py-1.5 text-xs font-bold text-amber-200 transition hover:bg-amber-500/35 sm:flex-initial"
                         >
                           🔄 멤버 바꾸기
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleConfirmDraftToQueue(false)}
-                          className={`shrink-0 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${isReserved
-                              ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
+                          onClick={handleConfirmDraftToQueue}
+                          className={`w-full shrink-0 break-keep rounded-lg px-3.5 py-1.5 text-center text-xs font-bold leading-snug transition sm:w-auto sm:whitespace-nowrap ${isReserved
+                              ? hasInGameMemberInDraft
+                                ? "border border-amber-400/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                                : "bg-amber-400 text-zinc-950 hover:bg-amber-300"
                               : "bg-[#5a9cf8] text-white hover:bg-[#488be8]"
                             }`}
+                          title={
+                            hasInGameMemberInDraft
+                              ? `경기 중인 선수(${inGameNamesInDraft.join(", ")}) 코트 종료 후 확정할 수 있습니다`
+                              : undefined
+                          }
                         >
                           {isReserved
-                            ? "예약매칭 대기현황 확정"
+                            ? hasInGameMemberInDraft
+                              ? "⏳ 코트 종료·휴식 반영 후 확정 가능"
+                              : "📌 예약매칭 대기현황 확정"
                             : "대기현황에 확정 등록"}
                         </button>
                       </div>
@@ -4268,6 +4810,16 @@ function SessionMatchContent() {
                           {isReserved && (
                             <span className="rounded bg-amber-400 px-2 py-0.5 text-xs font-extrabold text-zinc-950">
                               📌 예약매칭
+                            </span>
+                          )}
+                          {match.mixBreakdownLabel && (
+                            <span className="rounded-md bg-sky-500/20 px-2 py-0.5 text-xs font-bold text-sky-200 ring-1 ring-sky-400/35">
+                              {match.mixBreakdownLabel}
+                            </span>
+                          )}
+                          {match.isCoPlayerHardBlockRelaxed && (
+                            <span className="rounded-md bg-amber-500/25 px-2 py-0.5 text-xs font-bold text-amber-200 ring-1 ring-amber-400/45">
+                              동반자 제한 완화 · 혼합 우선
                             </span>
                           )}
                           {match.isRelaxedReservation && (
@@ -4404,12 +4956,14 @@ function SessionMatchContent() {
                   <button
                     type="button"
                     onClick={handleAutoMatch}
-                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-bold shadow-sm transition ${isReservationModeActive
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-bold shadow-sm transition ${isConditionalMixMode && !endedCourtContext
                         ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
                         : "bg-[#5a9cf8] text-white hover:bg-[#488be8]"
                       }`}
                   >
-                    {isReservationModeActive ? "📌 예약매칭" : "⚡ 자동매칭"}
+                    {isConditionalMixMode && !endedCourtContext
+                      ? "📌 예약매칭"
+                      : "⚡ 자동매칭"}
                   </button>
                 </div>
               )}
@@ -4443,8 +4997,8 @@ function SessionMatchContent() {
                 </div>
               </search>
 
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-zinc-900 p-1">
                   {(
                     [
                       ["WAIT_ORDER", "대기순"],
@@ -4711,6 +5265,11 @@ function SessionMatchContent() {
                       selected={slotIdx !== -1}
                       selectionTeam={selectionTeam}
                       selectionSlotLabel={selectionSlotLabel}
+                      provisionalTag={
+                        provisionalDraftPlayerIds.has(player.id)
+                          ? "📌 예약잠정"
+                          : undefined
+                      }
                       onClick={
                         isAdmin
                           ? () => handleToggleManualSelect(player.id)
@@ -4876,7 +5435,7 @@ function SessionMatchContent() {
       >
         <div className="space-y-4 text-sm">
           <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3.5">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-xs font-bold text-amber-300">
                 우리 모임 공식 지정콕 (총 5종)
               </span>
@@ -4931,21 +5490,21 @@ function SessionMatchContent() {
             {players.map((p) => (
               <div
                 key={p.id}
-                className="flex items-center justify-between rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-3 py-2 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-3 py-2 text-xs"
               >
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-zinc-100">{p.name}</span>
-                  <span className="text-zinc-400">({p.grade}조)</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-bold text-zinc-100">{p.name}</span>
+                  <span className="shrink-0 text-zinc-400">({p.grade}조)</span>
                 </div>
                 {p.cockSubmitted ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-emerald-400">
                       제출 완료 ({p.cockQuantity}개 · {p.cockSubmittedAt})
                     </span>
                     <button
                       type="button"
                       onClick={() => handleCancelCockSubmission(p.id)}
-                      className="rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500/35"
+                      className="shrink-0 whitespace-nowrap rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500/35"
                     >
                       제출 취소
                     </button>
@@ -4954,7 +5513,7 @@ function SessionMatchContent() {
                   <button
                     type="button"
                     onClick={() => handleSubmitCockAndMoveToActive(p.id, 2)}
-                    className="rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-zinc-950 hover:bg-emerald-400"
+                    className="shrink-0 whitespace-nowrap rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-zinc-950 hover:bg-emerald-400"
                   >
                     콕 제출 처리
                   </button>
@@ -5253,10 +5812,10 @@ function SessionMatchContent() {
                 {filteredMembers.map((m) => (
                   <div
                     key={m.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/75 px-3.5 py-2.5 text-sm"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/75 px-3.5 py-2.5 text-sm"
                   >
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="font-bold text-white">{m.name}</span>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                      <span className="max-w-full truncate font-bold text-white">{m.name}</span>
                       <GenderBadge
                         gender={m.gender}
                         grade={m.grade}
@@ -5386,21 +5945,62 @@ function SessionMatchContent() {
             onPreferencesUpdated={(nextMap) => {
               setPreferencesMap(nextMap);
               if (draftMatch) {
-                if (
-                  draftMatch.isReservedMatch ||
-                  (unassignedWaitingPool.length <= 3 &&
-                    activeCourtMatches.length > 0)
-                ) {
-                  const refreshedReserved = generateReservationMatchDraft(
+                if (endedCourtContext) {
+                  const endedSet = new Set(endedCourtContext.endedPlayerIds);
+                  const wOnly = unassignedWaitingPool.filter(
+                    (p) => !endedSet.has(p.id)
+                  );
+                  const cOnly = unassignedWaitingPool.filter((p) =>
+                    endedSet.has(p.id)
+                  );
+                  const refreshedEnded = generateConditionalCourtMixPlan(
+                    wOnly,
+                    cOnly,
+                    {
+                      courtNumber: endedCourtContext.courtNumber,
+                      preferredType: queueFilter,
+                      preferencesMap: nextMap,
+                      stepIndex: 0,
+                      existingId: draftMatch.id,
+                      matchHistory: confirmedMatchHistory,
+                      activeEligiblePoolSize,
+                      thresholds: hardBlockThresholds,
+                      preferMix: true,
+                      endedCourtSourceIds: endedSet,
+                    }
+                  );
+                  setEndedCourtContext({
+                    ...endedCourtContext,
+                    plan: refreshedEnded,
+                  });
+                  setDraftMatch(refreshedEnded);
+                } else if (draftMatch.isReservedMatch || isConditionalMixMode) {
+                  const targetCourt =
+                    orderedActiveCourtMatches.find(
+                      (m) => m.courtNumber === draftMatch.sourceCourtNumber
+                    ) ?? orderedActiveCourtMatches[0];
+                  const courtPool = targetCourt
+                    ? [...targetCourt.teamA, ...targetCourt.teamB]
+                        .filter((pid) => !confirmedReservedIds.has(pid))
+                        .map((pid) => playerMap.get(pid))
+                        .filter((p): p is SessionPlayer => p !== undefined)
+                    : courtOrderedPlayers;
+                  const refreshedReserved = generateConditionalCourtMixPlan(
                     unassignedWaitingPool,
-                    courtOrderedPlayers,
-                    queueFilter,
-                    nextMap,
-                    0,
-                    draftMatch.id,
-                    confirmedMatchHistory,
-                    activeEligiblePoolSize,
-                    hardBlockThresholds
+                    courtPool,
+                    {
+                      courtNumber:
+                        targetCourt?.courtNumber ?? draftMatch.sourceCourtNumber,
+                      courtRank: draftMatch.sourceCourtRank ?? 1,
+                      preferredType: queueFilter,
+                      preferencesMap: nextMap,
+                      stepIndex: 0,
+                      existingId: draftMatch.id,
+                      matchHistory: confirmedMatchHistory,
+                      activeEligiblePoolSize,
+                      thresholds: hardBlockThresholds,
+                      preferMix: true,
+                    }
                   );
                   setDraftMatch(refreshedReserved);
                 } else {
@@ -5516,7 +6116,7 @@ function SessionMatchContent() {
 
           {/* 90일 보존 매칭 결정 로그 목록 */}
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <h3 className="text-sm font-bold text-white">
                 매칭 결정 감사 로그 ({decisionLogs.length}건 · 90일 보존)
               </h3>

@@ -25,6 +25,15 @@ import {
   resolveEloAfterGradeChange,
   saveLocalMemberElos,
 } from "@/data/membersData";
+import {
+  DEFAULT_DESIGNATED_SHUTTLECOCKS,
+  DESIGNATED_SHUTTLECOCKS_STORAGE_KEY,
+  normalizeDesignatedShuttlecockList,
+  readLocalDesignatedShuttlecocks,
+  saveLocalDesignatedShuttlecocks,
+  type DesignatedShuttlecockItem,
+  type DesignatedShuttlecockTag,
+} from "@/data/shuttlecocksData";
 import type {
   AgeGroup,
   Gender,
@@ -67,34 +76,6 @@ import {
   resolveDynamicHardBlockGap,
   revalidateOrReplanEndedCourtMatch,
 } from "@/utils/matchingEngine";
-
-const DESIGNATED_SHUTTLECOCKS = [
-  {
-    name: "삼화더블랙",
-    tag: "기본 지정콕",
-    desc: "내구성과 비행 안정성이 우수한 메인 지정구",
-  },
-  {
-    name: "삼화900",
-    tag: "지정콕",
-    desc: "정모 호환 제출 가능 지정구",
-  },
-  {
-    name: "KBB79",
-    tag: "지정콕",
-    desc: "정모 호환 제출 가능 지정구",
-  },
-  {
-    name: "보본365",
-    tag: "지정콕",
-    desc: "정모 호환 제출 가능 지정구",
-  },
-  {
-    name: "닉텐블랙",
-    tag: "지정콕",
-    desc: "정모 호환 제출 가능 지정구",
-  },
-] as const;
 
 const MATCH_TYPE_LABEL: Record<MatchGame["matchType"], string> = {
   MEN_DOUBLE: "남복",
@@ -870,9 +851,21 @@ function SessionMatchContent() {
     oldPlayerId: number;
   } | null>(null);
 
-  // 지정콕 확인 팝업 & 게스트 추가 모달 & 미참석 회원 추가 모달 상태
+  // 지정콕 확인 팝업(전 정모 공통 목록 관리) & 게스트 추가 모달 & 미참석 회원 추가 모달 상태
   const [isDesignatedCockModalOpen, setIsDesignatedCockModalOpen] =
     useState(false);
+  const [designatedShuttlecocks, setDesignatedShuttlecocks] = useState<
+    DesignatedShuttlecockItem[]
+  >(() => DEFAULT_DESIGNATED_SHUTTLECOCKS.map((item) => ({ ...item })));
+  const designatedShuttlecocksUpdatedAtRef = useRef<number>(0);
+  const [newCockName, setNewCockName] = useState("");
+  const [newCockTag, setNewCockTag] =
+    useState<DesignatedShuttlecockTag>("지정콕");
+  const [cockFormError, setCockFormError] = useState<string | null>(null);
+  const [editingCockName, setEditingCockName] = useState<string | null>(null);
+  const [editCockNameInput, setEditCockNameInput] = useState("");
+  const [editCockTagInput, setEditCockTagInput] =
+    useState<DesignatedShuttlecockTag>("지정콕");
   const [arrivedTab, setArrivedTab] = useState<"UNSUBMITTED" | "SUBMITTED">(
     "UNSUBMITTED"
   );
@@ -938,6 +931,258 @@ function SessionMatchContent() {
       isMounted = false;
     };
   }, []);
+
+  // 모든 정모 일정에서 공통으로 쓰는 공식 지정콕 목록 로드·동기화 (localStorage + PostgreSQL + 탭 간 실시간 동기화)
+  const syncDesignatedShuttlecocksFromServer = useCallback(async () => {
+    try {
+      const res = await fetch("/api/designated-shuttlecocks", {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        source?: string;
+        shuttlecocks?: DesignatedShuttlecockItem[];
+        updatedAt?: number;
+      } | null;
+      if (!data || !Array.isArray(data.shuttlecocks)) return;
+
+      const serverUpdatedAt = Number(data.updatedAt) || 0;
+      const localUpdatedAt = designatedShuttlecocksUpdatedAtRef.current;
+
+      if (data.source === "db" && serverUpdatedAt >= localUpdatedAt) {
+        const normalized = normalizeDesignatedShuttlecockList(data.shuttlecocks);
+        designatedShuttlecocksUpdatedAtRef.current = serverUpdatedAt;
+        setDesignatedShuttlecocks(normalized);
+        saveLocalDesignatedShuttlecocks({
+          shuttlecocks: normalized,
+          updatedAt: serverUpdatedAt,
+        });
+      } else if (localUpdatedAt > serverUpdatedAt) {
+        const localSnap = readLocalDesignatedShuttlecocks();
+        if (localSnap) {
+          void fetch("/api/designated-shuttlecocks", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            keepalive: true,
+            body: JSON.stringify(localSnap),
+          }).catch(() => {
+            // ignore
+          });
+        }
+      }
+    } catch {
+      // ignore offline DB errors; localStorage cache remains active
+    }
+  }, []);
+
+  useEffect(() => {
+    let isMounted = true;
+    queueMicrotask(() => {
+      if (!isMounted) return;
+      const localSnap = readLocalDesignatedShuttlecocks();
+      if (
+        localSnap &&
+        localSnap.updatedAt >= designatedShuttlecocksUpdatedAtRef.current
+      ) {
+        designatedShuttlecocksUpdatedAtRef.current = localSnap.updatedAt;
+        setDesignatedShuttlecocks(localSnap.shuttlecocks);
+      }
+      void syncDesignatedShuttlecocksFromServer();
+    });
+
+    const handleStorageSync = (event: StorageEvent) => {
+      if (event.key !== DESIGNATED_SHUTTLECOCKS_STORAGE_KEY) return;
+      const localSnap = readLocalDesignatedShuttlecocks();
+      if (
+        localSnap &&
+        localSnap.updatedAt >= designatedShuttlecocksUpdatedAtRef.current
+      ) {
+        designatedShuttlecocksUpdatedAtRef.current = localSnap.updatedAt;
+        setDesignatedShuttlecocks(localSnap.shuttlecocks);
+      }
+    };
+
+    const handleFocusSync = () => {
+      const localSnap = readLocalDesignatedShuttlecocks();
+      if (
+        localSnap &&
+        localSnap.updatedAt > designatedShuttlecocksUpdatedAtRef.current
+      ) {
+        designatedShuttlecocksUpdatedAtRef.current = localSnap.updatedAt;
+        setDesignatedShuttlecocks(localSnap.shuttlecocks);
+      }
+      void syncDesignatedShuttlecocksFromServer();
+    };
+
+    window.addEventListener("storage", handleStorageSync);
+    window.addEventListener("focus", handleFocusSync);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("storage", handleStorageSync);
+      window.removeEventListener("focus", handleFocusSync);
+    };
+  }, [syncDesignatedShuttlecocksFromServer]);
+
+  const commitDesignatedShuttlecocks = useCallback(
+    (nextRawList: DesignatedShuttlecockItem[]) => {
+      const normalized = normalizeDesignatedShuttlecockList(nextRawList);
+      const nextUpdatedAt = Date.now();
+      designatedShuttlecocksUpdatedAtRef.current = nextUpdatedAt;
+      setDesignatedShuttlecocks(normalized);
+      saveLocalDesignatedShuttlecocks({
+        shuttlecocks: normalized,
+        updatedAt: nextUpdatedAt,
+      });
+
+      fetch("/api/designated-shuttlecocks", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        keepalive: true,
+        body: JSON.stringify({
+          shuttlecocks: normalized,
+          updatedAt: nextUpdatedAt,
+        }),
+      }).catch(() => {
+        // DB 연결 실패 시에도 localStorage 통해 모든 정모 화면에서 즉시 공유 유지
+      });
+    },
+    []
+  );
+
+  const handleAddDesignatedShuttlecock = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const trimmedName = newCockName.trim();
+      if (!trimmedName) {
+        setCockFormError("추가할 지정콕 이름을 입력해주세요.");
+        return;
+      }
+      const duplicate = designatedShuttlecocks.some(
+        (c) => c.name.trim().toLowerCase() === trimmedName.toLowerCase()
+      );
+      if (duplicate) {
+        setCockFormError(`'${trimmedName}'은(는) 이미 등록된 지정콕입니다.`);
+        return;
+      }
+
+      const nextList: DesignatedShuttlecockItem[] = [
+        ...designatedShuttlecocks,
+        {
+          name: trimmedName,
+          tag: newCockTag,
+          desc:
+            newCockTag === "기본 지정콕"
+              ? "내구성과 비행 안정성이 우수한 메인 지정구"
+              : "정모 호환 제출 가능 지정구",
+        },
+      ];
+      commitDesignatedShuttlecocks(nextList);
+      setNewCockName("");
+      setCockFormError(null);
+    },
+    [
+      newCockName,
+      newCockTag,
+      designatedShuttlecocks,
+      commitDesignatedShuttlecocks,
+    ]
+  );
+
+  const handleDeleteDesignatedShuttlecock = useCallback(
+    (targetName: string) => {
+      const nextList = designatedShuttlecocks.filter(
+        (c) => c.name !== targetName
+      );
+      if (editingCockName === targetName) {
+        setEditingCockName(null);
+        setEditCockNameInput("");
+      }
+      setCockFormError(null);
+      commitDesignatedShuttlecocks(nextList);
+    },
+    [designatedShuttlecocks, editingCockName, commitDesignatedShuttlecocks]
+  );
+
+  const handleToggleDesignatedCockTag = useCallback(
+    (targetName: string) => {
+      const nextList = designatedShuttlecocks.map((c) => {
+        if (c.name !== targetName) return c;
+        const nextTag: DesignatedShuttlecockTag =
+          c.tag === "기본 지정콕" ? "지정콕" : "기본 지정콕";
+        return {
+          ...c,
+          tag: nextTag,
+          desc:
+            nextTag === "기본 지정콕"
+              ? "내구성과 비행 안정성이 우수한 메인 지정구"
+              : "정모 호환 제출 가능 지정구",
+        };
+      });
+      commitDesignatedShuttlecocks(nextList);
+    },
+    [designatedShuttlecocks, commitDesignatedShuttlecocks]
+  );
+
+  const handleStartEditDesignatedShuttlecock = useCallback(
+    (item: DesignatedShuttlecockItem) => {
+      setEditingCockName(item.name);
+      setEditCockNameInput(item.name);
+      setEditCockTagInput(item.tag);
+      setCockFormError(null);
+    },
+    []
+  );
+
+  const handleSaveEditDesignatedShuttlecock = useCallback(() => {
+    if (!editingCockName) return;
+    const trimmed = editCockNameInput.trim();
+    if (!trimmed) {
+      setCockFormError("수정할 지정콕 이름을 입력해주세요.");
+      return;
+    }
+    const duplicate = designatedShuttlecocks.some(
+      (c) =>
+        c.name !== editingCockName &&
+        c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      setCockFormError(`'${trimmed}'은(는) 이미 등록된 지정콕입니다.`);
+      return;
+    }
+
+    const nextList = designatedShuttlecocks.map((c) =>
+      c.name === editingCockName
+        ? {
+            ...c,
+            name: trimmed,
+            tag: editCockTagInput,
+            desc:
+              editCockTagInput === "기본 지정콕"
+                ? "내구성과 비행 안정성이 우수한 메인 지정구"
+                : "정모 호환 제출 가능 지정구",
+          }
+        : c
+    );
+    commitDesignatedShuttlecocks(nextList);
+    setEditingCockName(null);
+    setEditCockNameInput("");
+    setCockFormError(null);
+  }, [
+    editingCockName,
+    editCockNameInput,
+    editCockTagInput,
+    designatedShuttlecocks,
+    commitDesignatedShuttlecocks,
+  ]);
+
+  const handleResetDefaultShuttlecocks = useCallback(() => {
+    setEditingCockName(null);
+    setEditCockNameInput("");
+    setCockFormError(null);
+    commitDesignatedShuttlecocks(
+      DEFAULT_DESIGNATED_SHUTTLECOCKS.map((item) => ({ ...item }))
+    );
+  }, [commitDesignatedShuttlecocks]);
 
   const flushSessionStateToDb = useCallback(
     async (snapshot: PersistedSessionState | null) => {
@@ -4207,7 +4452,11 @@ function SessionMatchContent() {
                 {/* 지정콕 확인 버튼 */}
                 <button
                   type="button"
-                  onClick={() => setIsDesignatedCockModalOpen(true)}
+                  onClick={() => {
+                    setCockFormError(null);
+                    setEditingCockName(null);
+                    setIsDesignatedCockModalOpen(true);
+                  }}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-400/45 bg-amber-400/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25"
                 >
                   🏸 지정콕 확인
@@ -5577,66 +5826,290 @@ function SessionMatchContent() {
         </div>
       </main>
 
-      {/* 지정콕 확인 팝업 (삼화더블랙, 삼화900, KBB79, 보본365, 닉텐블랙) */}
+      {/* 지정콕 확인 및 편집 팝업 (모든 정모 일정 공통 동기화) */}
       <Modal
         isOpen={isDesignatedCockModalOpen}
-        onClose={() => setIsDesignatedCockModalOpen(false)}
-        title="🏸 데일리민턴 지정콕 안내 및 제출 현황"
+        onClose={() => {
+          setCockFormError(null);
+          setEditingCockName(null);
+          setIsDesignatedCockModalOpen(false);
+        }}
+        size="2xl"
+        title="🏸 데일리민턴 지정콕 안내 · 편집 및 제출 현황"
       >
         <div className="space-y-4 text-sm">
-          <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3.5">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
-              <span className="text-xs font-bold text-amber-300">
-                우리 모임 공식 지정콕 (총 5종)
-              </span>
-              <span className="rounded bg-amber-400/20 px-2 py-0.5 text-xs font-semibold text-amber-200">
-                1인당 지정콕 2개 제출
-              </span>
+          <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 sm:p-4">
+            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-bold text-amber-300 sm:text-sm">
+                    우리 모임 공식 지정콕 (총 {designatedShuttlecocks.length}종)
+                  </span>
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                    모든 정모 공통 적용
+                  </span>
+                </div>
+                {isAdmin && (
+                  <p className="mt-0.5 text-[11px] leading-snug text-amber-200/80">
+                    여기서 지정콕을 추가·수정·삭제하면 다른 모든 정모 일정에도 동일하게 반영됩니다.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+                <span className="whitespace-nowrap rounded bg-amber-400/20 px-2 py-1 text-xs font-semibold text-amber-200">
+                  1인당 지정콕 2개 제출
+                </span>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={handleResetDefaultShuttlecocks}
+                    className="whitespace-nowrap rounded border border-zinc-700 bg-zinc-900/90 px-2 py-1 text-[11px] font-semibold text-zinc-300 transition hover:border-amber-400/50 hover:text-amber-200"
+                    title="초기 기본 5종 지정콕으로 되돌리기"
+                  >
+                    기본 5종 복원
+                  </button>
+                )}
+              </div>
             </div>
 
-            <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {DESIGNATED_SHUTTLECOCKS.map((cock, idx) => (
-                <li
-                  key={cock.name}
-                  className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#151821] px-3 py-2"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-400/20 text-xs font-bold text-amber-300">
-                      {idx + 1}
-                    </span>
-                    <span className="font-bold text-white">{cock.name}</span>
+            {isAdmin && (
+              <form
+                onSubmit={handleAddDesignatedShuttlecock}
+                className="mb-3 space-y-1.5"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
+                  <label htmlFor="new-designated-cock-input" className="sr-only">
+                    새 지정콕 이름
+                  </label>
+                  <input
+                    id="new-designated-cock-input"
+                    type="text"
+                    maxLength={40}
+                    value={newCockName}
+                    onChange={(e) => {
+                      setNewCockName(e.target.value);
+                      if (cockFormError) setCockFormError(null);
+                    }}
+                    placeholder="새 지정콕 이름 입력 (예: 요넥스 AS-50)"
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-base text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-amber-400 sm:text-xs"
+                  />
+                  <div className="flex shrink-0 items-center gap-2">
+                    <label
+                      htmlFor="new-designated-cock-tag"
+                      className="sr-only"
+                    >
+                      지정콕 구분
+                    </label>
+                    <select
+                      id="new-designated-cock-tag"
+                      value={newCockTag}
+                      onChange={(e) =>
+                        setNewCockTag(
+                          e.target.value === "기본 지정콕"
+                            ? "기본 지정콕"
+                            : "지정콕"
+                        )
+                      }
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs font-semibold text-zinc-200 outline-none focus:border-amber-400 sm:flex-initial"
+                    >
+                      <option value="지정콕">지정콕</option>
+                      <option value="기본 지정콕">기본 지정콕</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="shrink-0 whitespace-nowrap rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 shadow-sm transition hover:bg-amber-300"
+                    >
+                      + 지정콕 추가
+                    </button>
                   </div>
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-medium text-zinc-300">
-                    {cock.tag}
-                  </span>
-                </li>
-              ))}
-            </ul>
+                </div>
+                {cockFormError && (
+                  <p className="text-xs font-semibold text-rose-300">
+                    {cockFormError}
+                  </p>
+                )}
+              </form>
+            )}
+
+            {designatedShuttlecocks.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-zinc-700/80 bg-[#151821]/70 px-3 py-5 text-center text-xs text-zinc-400">
+                등록된 공식 지정콕이 없습니다.
+                {isAdmin && " 위 입력창에서 새 지정콕을 추가하거나 [기본 5종 복원]을 눌러주세요."}
+              </div>
+            ) : (
+              <ul className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {designatedShuttlecocks.map((cock, idx) => {
+                  const isEditingThis =
+                    isAdmin && editingCockName === cock.name;
+                  return (
+                    <li
+                      key={cock.name}
+                      className={`rounded-lg border bg-[#151821] px-3 py-2.5 transition ${isEditingThis
+                          ? "border-amber-400/70 md:col-span-2"
+                          : "border-zinc-800"
+                        }`}
+                    >
+                      {isEditingThis ? (
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-xs font-bold text-amber-300">
+                              {idx + 1}
+                            </span>
+                            <input
+                              type="text"
+                              maxLength={40}
+                              value={editCockNameInput}
+                              onChange={(e) => {
+                                setEditCockNameInput(e.target.value);
+                                if (cockFormError) setCockFormError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleSaveEditDesignatedShuttlecock();
+                                } else if (e.key === "Escape") {
+                                  setEditingCockName(null);
+                                  setCockFormError(null);
+                                }
+                              }}
+                              aria-label="지정콕 이름 수정"
+                              className="min-w-0 flex-1 rounded-md border border-amber-400/60 bg-zinc-900 px-2.5 py-1.5 text-base font-bold text-white outline-none sm:text-xs"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <select
+                              value={editCockTagInput}
+                              onChange={(e) =>
+                                setEditCockTagInput(
+                                  e.target.value === "기본 지정콕"
+                                    ? "기본 지정콕"
+                                    : "지정콕"
+                                )
+                              }
+                              aria-label="지정콕 구분 수정"
+                              className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs font-semibold text-zinc-200 outline-none"
+                            >
+                              <option value="지정콕">지정콕</option>
+                              <option value="기본 지정콕">기본 지정콕</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={handleSaveEditDesignatedShuttlecock}
+                              className="shrink-0 whitespace-nowrap rounded-md bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-emerald-400"
+                            >
+                              저장
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCockName(null);
+                                setCockFormError(null);
+                              }}
+                              className="shrink-0 whitespace-nowrap rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-semibold text-zinc-300 transition hover:bg-zinc-700"
+                            >
+                              취소
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-xs font-bold text-amber-300">
+                              {idx + 1}
+                            </span>
+                            <span className="min-w-0 break-words font-bold text-white">
+                              {cock.name}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isAdmin ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleDesignatedCockTag(cock.name)
+                                }
+                                title="클릭하여 기본 지정콕 / 지정콕 구분 전환"
+                                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-semibold transition ${cock.tag === "기본 지정콕"
+                                    ? "bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/30"
+                                    : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                                  }`}
+                              >
+                                {cock.tag}
+                              </button>
+                            ) : (
+                              <span
+                                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-semibold ${cock.tag === "기본 지정콕"
+                                    ? "bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/40"
+                                    : "bg-zinc-800 text-zinc-300"
+                                  }`}
+                              >
+                                {cock.tag}
+                              </span>
+                            )}
+
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleStartEditDesignatedShuttlecock(cock)
+                                  }
+                                  className="shrink-0 whitespace-nowrap rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-semibold text-zinc-300 transition hover:border-sky-400/50 hover:text-sky-200"
+                                >
+                                  수정
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleDeleteDesignatedShuttlecock(cock.name)
+                                  }
+                                  className="shrink-0 whitespace-nowrap rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-bold text-rose-200 transition hover:bg-rose-500/30"
+                                >
+                                  삭제
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
 
           {/* 제출 현황 요약 */}
-          <div className="grid grid-cols-3 gap-2 rounded-xl border border-zinc-800 bg-zinc-900 p-3 text-center">
+          <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 text-center sm:gap-2 sm:p-3">
             <div>
-              <div className="text-xs text-zinc-400">총 참석 인원</div>
-              <div className="mt-0.5 text-base font-bold text-white">
+              <div className="text-[11px] text-zinc-400 sm:text-xs">
+                총 참석 인원
+              </div>
+              <div className="mt-0.5 text-sm font-bold text-white sm:text-base">
                 {cockSummary.totalParticipants}명
               </div>
             </div>
             <div>
-              <div className="text-xs text-zinc-400">제출 완료</div>
-              <div className="mt-0.5 text-base font-bold text-emerald-400">
+              <div className="text-[11px] text-zinc-400 sm:text-xs">
+                제출 완료
+              </div>
+              <div className="mt-0.5 text-sm font-bold text-emerald-400 sm:text-base">
                 {cockSummary.submittedCount}명
               </div>
             </div>
             <div>
-              <div className="text-xs text-zinc-400">누적 셔틀콕</div>
-              <div className="mt-0.5 text-base font-bold text-[#5a9cf8]">
+              <div className="text-[11px] text-zinc-400 sm:text-xs">
+                누적 셔틀콕
+              </div>
+              <div className="mt-0.5 text-sm font-bold text-[#5a9cf8] sm:text-base">
                 {cockSummary.totalCocks}개
               </div>
             </div>
           </div>
 
-          <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+          <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1 sm:max-h-64">
             {players.map((p) => (
               <div
                 key={p.id}

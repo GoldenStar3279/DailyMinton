@@ -1842,24 +1842,12 @@ function SessionMatchContent() {
       (p): p is SessionPlayer => p !== undefined
     );
 
-    const seenCandidateIds = new Set<number>();
-    const rawSwapCandidates: SessionPlayer[] = [];
-    const pushIfEligible = (p: SessionPlayer) => {
-      if (p.id === swapTarget.oldPlayerId) return;
-      if (reservedPlayerIds.has(p.id)) return;
-      if (seenCandidateIds.has(p.id)) return;
-      seenCandidateIds.add(p.id);
-      rawSwapCandidates.push(p);
-    };
-
-    players.forEach((p) => {
-      if (p.status === "WAITING") {
-        pushIfEligible(p);
-      }
-    });
-    courtOrderedPlayers.forEach((cp) => {
-      pushIfEligible(cp);
-    });
+    const rawSwapCandidates = players.filter(
+      (p) =>
+        p.status === "WAITING" &&
+        !reservedPlayerIds.has(p.id) &&
+        p.id !== swapTarget.oldPlayerId
+    );
 
     const avoidFreeCandidates = rawSwapCandidates.filter(
       (candidate) =>
@@ -1906,7 +1894,6 @@ function SessionMatchContent() {
       const isPreferredPartner = partnerPlayer
         ? isPreferredPartnerPair(partnerPlayer, candidate, preferencesMap, nextType)
         : false;
-      const courtInfo = playerInGameCourtMap.get(candidate.id);
 
       return {
         candidate,
@@ -1917,7 +1904,6 @@ function SessionMatchContent() {
         projectedGroupSpread,
         seatScoreGap,
         isPreferredPartner,
-        courtInfo,
       };
     });
 
@@ -1937,11 +1923,6 @@ function SessionMatchContent() {
       if (a.isPreferredPartner !== b.isPreferredPartner) {
         return a.isPreferredPartner ? -1 : 1;
       }
-      const aWaiting = a.courtInfo ? 1 : 0;
-      const bWaiting = b.courtInfo ? 1 : 0;
-      if (aWaiting !== bWaiting) {
-        return aWaiting - bWaiting;
-      }
       return a.candidate.lastWaitStartedAt - b.candidate.lastWaitStartedAt;
     });
 
@@ -1957,9 +1938,7 @@ function SessionMatchContent() {
     playerMap,
     reservedPlayerIds,
     players,
-    courtOrderedPlayers,
     preferencesMap,
-    playerInGameCourtMap,
   ]);
 
   const cockSummary = useMemo(() => {
@@ -4990,7 +4969,7 @@ function SessionMatchContent() {
       <Modal
         isOpen={swapTarget !== null}
         onClose={() => setSwapTarget(null)}
-        title="대기 인원(또는 코트 선투입 인원)으로 멤버 교체"
+        title="선수현황 대기 인원으로 멤버 교체"
         size="2xl"
       >
         <div className="space-y-3 text-sm">
@@ -5010,13 +4989,14 @@ function SessionMatchContent() {
             </div>
           ) : (
             <p className="text-xs text-zinc-400">
-              교체할 선수를 아래 명단에서 선택하세요. (레이팅 부합순 정렬)
+              선수현황에 남아 있는 대기 인원 중 교체할 선수를 선택하세요.
+              (레이팅 부합순 정렬)
             </p>
           )}
           {!swapModalEvaluation ||
           swapModalEvaluation.candidates.length === 0 ? (
             <div className="py-6 text-center text-xs text-zinc-500">
-              교체 가능한 후보 선수가 없습니다.
+              선수현황에 교체 가능한 대기 선수가 없습니다.
             </div>
           ) : (
             <div className="max-h-[52dvh] space-y-2 overflow-y-auto pr-1 sm:max-h-[58dvh]">
@@ -5027,7 +5007,6 @@ function SessionMatchContent() {
                   isBalancedGender,
                   projectedTeamDiff,
                   isPreferredPartner,
-                  courtInfo,
                 } = entry;
 
                 const diffBadgeClass =
@@ -5065,15 +5044,9 @@ function SessionMatchContent() {
                             성별 3:1
                           </span>
                         )}
-                        {courtInfo ? (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-bold text-amber-300">
-                            {courtInfo.courtNumber}번코트·{courtInfo.entryRank}순번
-                          </span>
-                        ) : (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
-                            선수현황 대기
-                          </span>
-                        )}
+                        <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-bold text-emerald-300">
+                          선수현황 대기
+                        </span>
                         <button
                           type="button"
                           onClick={() => handleReplaceMember(candidate.id)}
